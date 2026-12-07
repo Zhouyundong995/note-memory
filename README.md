@@ -92,8 +92,24 @@ MIT
 - **Durable async writes**: turn extraction goes to a local `queue.jsonl` spool and a single worker thread, so a slow LLM call or process exit cannot silently lose a turn; `notes_queue` inspects/flushes it.
 - **Self-hosted HTTP API**: `python server.py` exposes `127.0.0.1:8765` with `/health`, `/stats`, `/recall`, `/retain`, `/reflect`, `/embed`, `/calibrate`, `/observations`, `/queue`. Binds loopback only, no auth — do not expose it to a network.
 
+
+## Architecture (v2)
+
+`framework.py` is the single source of truth for the memory architecture and is inspectable at runtime via `notes_framework` or `GET /framework`:
+
+- versioned schema (`schema_meta`, currently v2) with idempotent migrations
+- explicit 10-stage write/consolidation pipeline: ingest → extract → intake → dedupe → embed → index → consolidate → retrieve → synthesize → calibrate
+- lifecycle state machine: active / superseded / warm / cold / deleted, with tombstone restore
+- retrieval arm registry with weights (keyword 1.4, semantic 1.6, vector 1.0, graph 0.6, temporal 0.5) feeding weighted RRF
+- `memory_kinds` taxonomy
+
+Operations: `python cli.py doctor|stats|framework|eval|recall|retain|queue`. `eval` is a local, network-free benchmark; `eval --semantic` re-runs it through the configured embedding API.
+
+Measured on the 6-case local benchmark: trigram-only hit@3 = 0.667, MRR = 0.556; with the real embedding arm hit@3 = 1.0, MRR = 0.917.
+
 ## Changelog
 
+- 2.0.0: framework layer (versioned schema, explicit pipeline/lifecycle/arm registry), weighted RRF, standalone CLI, local eval harness with semantic/trigram comparison.
 - 1.4.0: real semantic embeddings via `/embeddings`, durable async write queue, local HTTP API server, embedding backfill tool.
 - 1.3.0: LLM query decomposition + deep recall, meta-memory calibration, procedural memory, idempotent markdown bootstrap.
 - 1.2.0: evidence-grounded observations, explicit LLM rerank, local entity resolution, optional LLM schema consolidation.
