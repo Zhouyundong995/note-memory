@@ -96,7 +96,7 @@ def parse_temporal(query: str):
 
 
 def now() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    return datetime.now().astimezone().isoformat(timespec="microseconds")
 
 
 def age_days(ts) -> int:
@@ -461,7 +461,7 @@ class Engine:
                        (now(), action, item_id, actor, jdump(detail) if not isinstance(detail, str) else detail, reason))
 
     def entity(self, name, etype="", profile="default"):
-        key = re.sub(r"[\s_\-（）()【】\[\]]", "", str(name or "")).lower()
+        key = re.sub(r"[\s_（）()【】\[\]]", "", str(name or "")).lower()
         if not key:
             return None
         row = self.c.execute("SELECT id FROM entities WHERE canonical=?", (key,)).fetchone()
@@ -614,21 +614,61 @@ class Engine:
                 "intents": len(raw.get("intents") or []) if isinstance(raw, dict) else 0}
 
     def mark_superseded(self, scope=None):
-        """去重/双时态阶段：同 subject+predicate 只保留最新一条 active。"""
+        """去重/双时态阶段：同 subject+predicate+kind+scope 只保留最新；关闭旧记录的 recorded_to/valid_to。"""
         where = "state='active'" + (" AND scope=?" if scope else "")
         args = (scope,) if scope else ()
+        rows = list(self.c.execute(
+            f"""SELECT id,subject,predicate,kind,scope,recorded_at,valid_from,valid_to
+                FROM items WHERE {where}
+                ORDER BY subject,predicate,kind,scope,recorded_at,id""", args))
+        groups: dict[tuple, list] = {}
+        for r in rows:
+            groups.setdefault((r["subject"], r["predicate"], r["kind"], r["scope"]), []).append(r)
         changed = 0
-        for row in self.c.execute(f"SELECT subject,predicate,id FROM items WHERE {where}", args):
-            newer = self.c.execute("""SELECT id FROM items WHERE subject=? AND predicate=? AND state='active'
-                                      ORDER BY recorded_at DESC,id DESC LIMIT 1""",
-                                   (row["subject"], row["predicate"])).fetchone()
-            if newer and newer["id"] != row["id"]:
-                self.c.execute("UPDATE items SET state='superseded',recorded_to=? WHERE id=?",
-                               (now(), row["id"]))
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            successor = members[-1]
+            for old in members[:-1]:
+                if old["valid_to"] and successor["valid_from"] and old["valid_to"] <= successor["valid_from"]:
+                    continue
+                close = successor["valid_from"] or successor["recorded_at"]
+                self.c.execute("""UPDATE items SET state='superseded', recorded_to=?, valid_to=?,
+                                  superseded_by=? WHERE id=?""",
+                               (successor["recorded_at"], close, successor["id"], old["id"]))
                 changed += 1
         return changed
 
     # ---------- 检索 ----------
+    @staticmethod
+    def _query_terms(query):
+        ascii_terms = re.findall(r"[A-Za-z0-9_:.\-/]{2,}", query)
+        cjk = re.sub(r"[^\u4e00-\u9fff]+", "", query)
+        bigrams = [cjk[i:i + 2] for i in range(len(cjk) - 1)]
+        singles = [c for c in cjk if c not in "的了是在和与及或"]
+        return list(dict.fromkeys(ascii_terms + bigrams)), singles
+
+    def keyword_scores(self, query, states):
+        """IDF 加权词覆盖（替代永不命中的整句 FTS 短语）。"""
+        terms, singles = self._query_terms(query)
+        rows = list(self.c.execute(
+            f"SELECT id,content FROM items WHERE state IN ({','.join('?' * len(states))}) "
+            "AND quarantine=0", tuple(states)))
+        if not rows:
+            return {}
+        N = len(rows)
+        df = {term: sum(1 for r in rows if term.lower() in str(r["content"] or "").lower())
+              for term in terms}
+        idf = {term: math.log(1 + N / max(1, df[term])) for term in terms}
+        total = sum(idf.values()) or 1.0
+        scores = {}
+        for r in rows:
+            content = str(r["content"] or "").lower()
+            matched = sum(v for term, v in idf.items() if term.lower() in content)
+            if matched:
+                scores[r["id"]] = min(1.0, matched / total)
+        return scores
+
     PAST_RE = re.compile(r"之前|以前|上一版|原来|旧版|历史|过去|上次|前任")
     ALIASES = {"公开": "public", "私有": "private", "免费": "free", "开源": "public",
                "付费": "paid", "本地": "local", "云端": "cloud"}
@@ -651,6 +691,8 @@ class Engine:
         arms: dict[str, list[int]] = {}
         raw: dict[str, dict[int, float]] = {}
 
+        ranks: dict[str, dict[int, int]] = {}
+
         def add_arm(name, pairs):
             pairs = [(int(i), float(s)) for i, s in pairs if s > 0]
             best = {}
@@ -659,22 +701,18 @@ class Engine:
             ranked = sorted(best.items(), key=lambda x: -x[1])[:40]
             arms[name] = [i for i, _ in ranked]
             raw[name] = {i: s for i, s in ranked}
+            dense, last = {}, None
+            for i, s in ranked:
+                if last is None or s < last - 1e-12:
+                    dense_val = len(dense) + 1 if not dense else max(dense.values()) + 1
+                    last = s
+                dense[i] = dense_val
+            ranks[name] = dense
 
-        # 臂 1：关键词
-        fts = []
-        phrase = '"' + query.replace('"', " ") + '"'
-        try:
-            for r in self.c.execute("""SELECT rowid, -bm25(items_fts) AS s FROM items_fts
-                                       WHERE items_fts MATCH ? ORDER BY s DESC LIMIT 40""", (phrase,)):
-                fts.append((r["rowid"], normalize_bm25(float(r["s"]), query)))
-        except sqlite3.OperationalError:
-            pass
-        for term in ([query[i:i + 2] for i in range(len(query) - 1)][:12] or [query]):
-            for r in self.c.execute("SELECT id FROM items WHERE lower(content) LIKE ? LIMIT 20",
-                                    ("%" + term.lower() + "%",)):
-                fts.append((r["id"], 0.4))
-        if fts:
-            add_arm("keyword", fts)
+        # 臂 1：IDF 加权词覆盖
+        kw_scores = self.keyword_scores(query, states)
+        if kw_scores:
+            add_arm("keyword", list(kw_scores.items()))
 
         # 臂 2：trigram 向量
         qv = vectorize(query)
@@ -759,9 +797,17 @@ class Engine:
                    "graph": 0.6, "temporal": 0.5}
         rrf: dict[int, float] = {}
         for name, ids in arms.items():
+            vals = raw[name]
+            if not vals:
+                continue
+            mx, mn = max(vals.values()), min(vals.values())
+            if mx - mn < 1e-9:          # 平坦臂不投票
+                continue
             w = weights.get(name, _ARM_REGISTRY.get(name, {}).get("weight", 1.0))
-            for rank, iid in enumerate(ids, 1):
-                rrf[iid] = rrf.get(iid, 0.0) + w / (RRF_K + rank)
+            for iid in ids:
+                norm = (vals[iid] - mn) / (mx - mn)
+                rrf[iid] = rrf.get(iid, 0.0) + w * (
+                    0.55 / (RRF_K + ranks[name][iid]) + 0.45 * norm)
 
         out, seen = [], set()
         for iid, base in rrf.items():
@@ -791,24 +837,26 @@ class Engine:
                             for term, val in self.ALIASES.items())
             sem_strong = (sem_score >= 0.62 or
                           (sem_peak >= 0.075 and sem_score >= sem_med + 0.045))
-            strong = (sem_strong or alias_hit or kw_score >= 0.55 or lex_score >= 0.5 or overlap >= 2
+            strong = (sem_strong or alias_hit or kw_score >= 0.35 or lex_score >= 0.5 or overlap >= 2
                       or (vec_score >= 0.34 and overlap >= 1) or subject_hit)
             if not strong:
                 continue
             seen.add(key)
             decay = math.exp(-age_days(r["recorded_at"]) / 120) * (1 + math.log1p(r["access_count"]) * 0.08)
             veracity = VERACITY_WEIGHTS.get(r["veracity"] or "unknown", 0.5)
-            evidence = base * 10.0
-            total = evidence + r["confidence"] * 0.15 + r["trust"] * 0.05 + veracity * 0.05 + decay * 0.05
+            prior = 0.5 * r["confidence"] + 0.3 * r["trust"] + 0.2 * veracity
+            relevance = base
             if subject_hit:
-                total += 0.12
-            total += min(0.12, overlap * 0.03)
+                relevance += 0.08
+            relevance += min(0.08, overlap * 0.02)
             if alias_hit:
-                total += 0.08
+                relevance += 0.05
+            total = relevance * (0.85 + 0.15 * prior) + 0.01 * decay
             arm_detail = {name: round(raw[name][iid], 3) for name in arms if iid in raw[name]}
             out.append({"id": iid, "kind": r["kind"], "veracity": r["veracity"], "state": r["state"],
                         "text": f"{r['subject']} — {r['predicate']} — {r['object']}".strip(" —"),
                         "confidence": round(r["confidence"], 2), "score": round(total, 4),
+                        "relevance": round(relevance, 4), "prior": round(prior, 3),
                         "rrf": round(base, 4), "arms": arm_detail, "subject_hit": subject_hit,
                         "overlap": overlap,
                         "tier": r["tier"], "valid_from": r["valid_from"]})
@@ -1029,6 +1077,24 @@ class Engine:
         self.c.commit()
         return out
 
+    def history(self, subject, predicate=None, scope="default", limit=20):
+        """返回某 subject(+predicate) 的全部版本，含 active/superseded 和双时态区间。"""
+        q = "SELECT * FROM items WHERE subject=? AND scope=?"
+        args = [subject, scope]
+        if predicate:
+            q += " AND predicate=?"
+            args.append(predicate)
+        q += " ORDER BY recorded_at, id LIMIT ?"
+        args.append(limit)
+        out = []
+        for r in self.c.execute(q, args):
+            out.append({"id": r["id"], "subject": r["subject"], "predicate": r["predicate"],
+                        "object": r["object"], "state": r["state"], "kind": r["kind"],
+                        "valid_from": r["valid_from"], "valid_to": r["valid_to"],
+                        "recorded_at": r["recorded_at"], "recorded_to": r["recorded_to"],
+                        "superseded_by": r["superseded_by"]})
+        return {"subject": subject, "predicate": predicate, "versions": out}
+
     def observations(self, scope="default", limit=20):
         return [dict(r) for r in self.c.execute(
             "SELECT id,title,content,evidence,trend,confidence,created FROM observations WHERE scope=? ORDER BY id DESC LIMIT ?",
@@ -1156,7 +1222,7 @@ class Engine:
         self.c.commit()
         return {"ok": True, "added": added, "skipped": skipped}
 
-    def resolve_entities(self, threshold=0.82, cooccur_min=2):
+    def resolve_entities(self, threshold=0.95, cooccur_min=2):
         """本地实体消歧：trigram 相似度 + 共现信号 + union-find（Hindsight 思路）。"""
         import difflib
         rows = list(self.c.execute("SELECT id,canonical FROM entities"))
