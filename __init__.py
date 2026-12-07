@@ -51,6 +51,8 @@ TOOLS = [
             {}, []),
     _schema("notes_eval", "本地无网络检索评测:hits@3 与 MRR",
             {}, []),
+    _schema("notes_history", "查看某个 subject/predicate 的全部版本与双时态区间",
+            {"subject": {"type": "string"}, "predicate": {"type": "string"}}, ["subject"]),
     _schema("notes_lexicon", "为存量记忆批量生成检索关键词/同义词",
             {"limit": {"type": "integer"}}, []),
     _schema("notes_observations", "查看反思沉淀出的观察及其证据/趋势",
@@ -229,6 +231,8 @@ class NotesMemoryProvider(MemoryProvider):
                 return jdump({"depth": depth})
             if tool_name == "notes_framework":
                 return jdump(e.framework())
+            if tool_name == "notes_history":
+                return jdump(e.history(args["subject"], args.get("predicate"), self.scope))
             if tool_name == "notes_lexicon":
                 return jdump(e.enrich_lexicon(int(args.get("limit", 60))))
             if tool_name == "notes_eval":
