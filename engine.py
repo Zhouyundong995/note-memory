@@ -21,10 +21,15 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
+
+_LLM_LOCK = threading.Lock()
+_LLM_LAST = [0.0]
+
 
 try:
     from .framework import migrate as _migrate, describe as _describe_framework, ARM_REGISTRY as _ARM_REGISTRY
@@ -170,6 +175,16 @@ class Engine:
         self._cache: dict[str, str] = {}       # prefetch 结果缓存
         self._pending: list[str] = []
         self._threads: list[threading.Thread] = []
+        self.last_embed_error = None
+        self._embed_down_until = 0.0
+        self.embed_cache_path = Path(os.environ.get(
+            "NOTES_MEMORY_EMBED_CACHE") or (self.home / ".cache" / "notes-memory-embeddings.json"))
+        self._embed_cache = {}
+        try:
+            if self.embed_cache_path.exists():
+                self._embed_cache = json.loads(self.embed_cache_path.read_text())
+        except Exception:
+            self._embed_cache = {}
         self.queue_path = self.dir / "queue.jsonl"
         self._stop = threading.Event()
         self._worker = None
@@ -265,39 +280,76 @@ class Engine:
                            "max_tokens": max_tokens, "temperature": 0}).encode()
         req = urllib.request.Request(self.api, data=body, headers={
             "Content-Type": "application/json", "Authorization": "Bearer " + self.key})
-        for attempt in range(2):
+        last = None
+        for attempt in range(4):
+            with _LLM_LOCK:
+                gap = 1.2 - (time.time() - _LLM_LAST[0])
+                if gap > 0:
+                    time.sleep(gap)
+                _LLM_LAST[0] = time.time()
             try:
-                with urllib.request.urlopen(req, timeout=90) as r:
+                with urllib.request.urlopen(req, timeout=120) as r:
                     d = json.load(r)
                 msg = d["choices"][0]["message"]
                 return (msg.get("content") or msg.get("reasoning_content") or "").strip()
+            except urllib.error.HTTPError as e:
+                last = e
+                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    time.sleep(6 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"LLM 失败: {type(e).__name__}: {e}") from e
             except Exception as e:
-                if attempt:
-                    raise RuntimeError(f"LLM 失败: {type(e).__name__}: {e}") from e
+                last = e
+                if attempt < 3:
+                    time.sleep(3 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"LLM 失败: {type(e).__name__}: {e}") from e
+        raise RuntimeError(f"LLM 失败: {type(last).__name__}: {last}")
 
     def embed_batch(self, texts):
         """真实语义向量：走同一个 OpenAI 兼容 API 的 /embeddings 端点。未配置则返回 []。"""
         if not self.embed_model or not self.key:
             return []
+        if self._embed_down_until and time.time() < self._embed_down_until:
+            return []
         texts = [str(x or "")[:2000] for x in texts]
         if not texts:
             return []
+        keys = [hashlib.sha256((self.embed_model + "\x00" + t).encode()).hexdigest() for t in texts]
+        cached = [self._embed_cache.get(k) for k in keys]
+        if all(v is not None for v in cached):
+            return [packvec(v) for v in cached]
         body = json.dumps({"model": self.embed_model, "input": texts}).encode()
         req = urllib.request.Request(self.embed_api, data=body, headers={
             "Content-Type": "application/json", "Authorization": "Bearer " + self.key})
-        try:
-            with urllib.request.urlopen(req, timeout=90) as r:
-                data = json.load(r)
-            rows = data.get("data", [])
-            rows.sort(key=lambda x: x.get("index", 0))
-            vecs = [list(map(float, x.get("embedding") or [])) for x in rows]
-            dim = len(vecs[0]) if vecs else 0
-            if dim:
-                self.c.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('embed_dim',?)", (str(dim),))
-                self.c.commit()
-            return [packvec(v) for v in vecs]
-        except Exception:
-            return []
+        last = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=90) as r:
+                    data = json.load(r)
+                rows = data.get("data", [])
+                rows.sort(key=lambda x: x.get("index", 0))
+                vecs = [list(map(float, x.get("embedding") or [])) for x in rows]
+                dim = len(vecs[0]) if vecs else 0
+                if dim:
+                    self.c.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('embed_dim',?)", (str(dim),))
+                    self.c.commit()
+                for k, v in zip(keys, vecs):
+                    self._embed_cache[k] = v
+                try:
+                    self.embed_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    self.embed_cache_path.write_text(json.dumps(self._embed_cache), encoding="utf-8")
+                except OSError:
+                    pass
+                self.last_embed_error = None
+                return [packvec(v) for v in vecs]
+            except Exception as e:
+                last = e
+                if attempt < 2:
+                    time.sleep(1 + attempt)
+        self.last_embed_error = f"{type(last).__name__}: {str(last)[:200]}"
+        self._embed_down_until = time.time() + 120
+        return []
 
     def embed_one(self, text):
         v = self.embed_batch([text])
@@ -528,14 +580,7 @@ class Engine:
             iid = self.insert_item(it, scope, actor, trust)
             if iid:
                 added.append(iid)
-        # 双时态：同 subject+predicate 的旧记录 recorded_to 封口，不再参与召回
-        for row in self.c.execute("SELECT subject,predicate,id FROM items WHERE state='active'"):
-            newer = self.c.execute("""SELECT id FROM items WHERE subject=? AND predicate=? AND state='active'
-                                      ORDER BY recorded_at DESC,id DESC LIMIT 1""",
-                                   (row["subject"], row["predicate"])).fetchone()
-            if newer and newer["id"] != row["id"]:
-                self.c.execute("UPDATE items SET state='superseded',recorded_to=? WHERE id=?",
-                               (now(), row["id"]))
+        self.mark_superseded(scope)
         if isinstance(raw, dict):
             for sc in raw.get("schemas") or []:
                 if isinstance(sc, dict) and sc.get("name"):
@@ -549,6 +594,11 @@ class Engine:
             if isinstance(pr, dict) and pr.get("name"):
                 self.c.execute("INSERT INTO profiles(name,snapshot,ts) VALUES(?,?,?)",
                                (str(pr["name"]), jdump(pr.get("value")), now()))
+        if added:
+            try:
+                self.enrich_lexicon()
+            except Exception:
+                pass
         if added and self.embed_model:
             for i in range(0, len(added), 32):
                 chunk = added[i:i + 32]
@@ -563,11 +613,41 @@ class Engine:
         return {"added": added, "quarantined": quarantined, "schemas": len(raw.get("schemas") or []) if isinstance(raw, dict) else 0,
                 "intents": len(raw.get("intents") or []) if isinstance(raw, dict) else 0}
 
+    def mark_superseded(self, scope=None):
+        """去重/双时态阶段：同 subject+predicate 只保留最新一条 active。"""
+        where = "state='active'" + (" AND scope=?" if scope else "")
+        args = (scope,) if scope else ()
+        changed = 0
+        for row in self.c.execute(f"SELECT subject,predicate,id FROM items WHERE {where}", args):
+            newer = self.c.execute("""SELECT id FROM items WHERE subject=? AND predicate=? AND state='active'
+                                      ORDER BY recorded_at DESC,id DESC LIMIT 1""",
+                                   (row["subject"], row["predicate"])).fetchone()
+            if newer and newer["id"] != row["id"]:
+                self.c.execute("UPDATE items SET state='superseded',recorded_to=? WHERE id=?",
+                               (now(), row["id"]))
+                changed += 1
+        return changed
+
     # ---------- 检索 ----------
-    def recall(self, query: str, scope="default", k=K, include_shared=True):
-        """四臂检索 + RRF 融合（借鉴 Hindsight / mem0）。每臂保留原始分以便解释。"""
+    PAST_RE = re.compile(r"之前|以前|上一版|原来|旧版|历史|过去|上次|前任")
+    ALIASES = {"公开": "public", "私有": "private", "免费": "free", "开源": "public",
+               "付费": "paid", "本地": "local", "云端": "cloud"}
+
+    def recall(self, query: str, scope="default", k=K, include_shared=True, include_history=None,
+               use_semantic=True):
+        """五臂检索 + 加权 RRF + 证据闸门。
+
+        include_history=None 时自动判断：查询含"之前/以前/上一版…"则允许 superseded 行，
+        用于回答历史值；否则只看 active。证据弱的候选会被拒答（返回空）。
+        """
         if not query.strip():
             return []
+        if include_history is None:
+            include_history = bool(self.PAST_RE.search(query))
+        states = ("active", "superseded") if include_history else ("active",)
+        state_sql = ",".join("?" * len(states))
+        norm_q = re.sub(r"[\s_\-（）()【】\[\]:：,，。?？]", "", query).lower()
+
         arms: dict[str, list[int]] = {}
         raw: dict[str, dict[int, float]] = {}
 
@@ -580,7 +660,7 @@ class Engine:
             arms[name] = [i for i, _ in ranked]
             raw[name] = {i: s for i, s in ranked}
 
-        # 臂 1：关键词（FTS5 trigram + bigram 兜底，sigmoid 归一化）
+        # 臂 1：关键词
         fts = []
         phrase = '"' + query.replace('"', " ") + '"'
         try:
@@ -596,38 +676,53 @@ class Engine:
         if fts:
             add_arm("keyword", fts)
 
-        # 臂 2：本地字符 trigram 向量余弦
+        # 臂 2：trigram 向量
         qv = vectorize(query)
         vec = []
-        for r in self.c.execute("""SELECT id,vector FROM items WHERE state='active' AND quarantine=0
-                                   AND vector IS NOT NULL ORDER BY id DESC LIMIT 500"""):
+        for r in self.c.execute(f"""SELECT id,vector FROM items WHERE state IN ({state_sql})
+                                   AND quarantine=0 AND vector IS NOT NULL""", states):
             sim = cosine(qv, unpackvec(r["vector"]))
             if sim > 0.12:
                 vec.append((r["id"], sim))
         if vec:
             add_arm("vector", vec)
 
-        # 臂 2b：真实语义向量（云端 embedding API，本地存储）
+        # 臂 3：真实语义向量
         sem = []
-        if self.embed_model:
+        sem_all = []
+        if self.embed_model and use_semantic:
             qsem_raw = self.embed_one(query)
             qsem = unpackvec(qsem_raw) if qsem_raw else None
             if qsem:
-                for r in self.c.execute("""SELECT id,semvec FROM items WHERE state='active'
-                          AND quarantine=0 AND semvec IS NOT NULL"""):
+                for r in self.c.execute(f"""SELECT id,semvec FROM items WHERE state IN ({state_sql})
+                          AND quarantine=0 AND semvec IS NOT NULL""", states):
                     s = cosine(qsem, unpackvec(r["semvec"]))
+                    sem_all.append(s)
                     if s > 0.25:
                         sem.append((r["id"], s))
+        sem_med = 0.0
+        sem_peak = 0.0
+        if sem_all:
+            vals = sorted(sem_all)
+            sem_med = vals[len(vals) // 2]
+            sem_peak = vals[-1] - sem_med
+        self._last_query_stats = {"sem_top": max(sem_all) if sem_all else 0.0,
+                                  "sem_med": sem_med, "sem_peak": sem_peak}
         if sem:
             add_arm("semantic", sem)
 
-        # 臂 3：实体图 / 因果边扩展
+        # 臂 3b：关键词/同义词词表（插入时由 LLM 生成，查询零额外调用）
+        lex_scores = self.lexicon_scores(query, states)
+        if lex_scores:
+            add_arm("lexicon", list(lex_scores.items()))
+
+        # 臂 4：实体图 / 因果边
         seed = list(dict.fromkeys(i for ids in arms.values() for i in ids[:12]))
         graph = []
         for iid in seed:
             for r in self.c.execute("""SELECT i2.id FROM entity_links e1 JOIN entity_links e2
                         ON e1.entity_id=e2.entity_id JOIN items i2 ON i2.id=e2.item_id
-                        WHERE e1.item_id=? AND i2.state='active'""", (iid,)):
+                        WHERE e1.item_id=? AND i2.quarantine=0""", (iid,)):
                 graph.append((r["id"], 0.6))
             for r in self.c.execute("SELECT src,dst,relation FROM edges WHERE src=? OR dst=? LIMIT 8",
                                     (iid, iid)):
@@ -639,12 +734,15 @@ class Engine:
         if graph:
             add_arm("graph", graph)
 
-        # 臂 4：时效（查询里的时间约束 + 新鲜度）
+        # 臂 5：时效
         constraint = parse_temporal(query)
         temporal = []
-        for r in self.c.execute("SELECT id,valid_from,recorded_at FROM items WHERE state='active' AND quarantine=0"):
+        for r in self.c.execute(f"""SELECT id,valid_from,recorded_at,state FROM items
+                    WHERE state IN ({state_sql}) AND quarantine=0""", states):
             d = age_days(r["recorded_at"])
             s = math.exp(-d / 180)
+            if r["state"] == "superseded":
+                s = s * (1.6 if include_history else 0.05)
             if constraint:
                 stamp = r["valid_from"] or r["recorded_at"]
                 try:
@@ -653,15 +751,13 @@ class Engine:
                     day = None
                 if day is not None:
                     s = 1.5 if constraint[0] <= day < constraint[1] else 0.15
-                else:
-                    s *= 0.5
             temporal.append((r["id"], s))
         if temporal:
             add_arm("temporal", temporal)
 
-        # RRF：score(d) = Σ 1/(k + rank)
+        weights = {"keyword": 1.4, "semantic": 1.6, "lexicon": 1.2, "vector": 1.0,
+                   "graph": 0.6, "temporal": 0.5}
         rrf: dict[int, float] = {}
-        weights = {"keyword": 1.4, "semantic": 1.6, "vector": 1.0, "graph": 0.6, "temporal": 0.5}
         for name, ids in arms.items():
             w = weights.get(name, _ARM_REGISTRY.get(name, {}).get("weight", 1.0))
             for rank, iid in enumerate(ids, 1):
@@ -670,25 +766,191 @@ class Engine:
         out, seen = [], set()
         for iid, base in rrf.items():
             r = self.c.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
-            if not r or r["state"] != "active" or r["quarantine"]:
+            if not r or r["quarantine"]:
+                continue
+            if r["state"] not in states:
                 continue
             if r["scope"] != scope and not (include_shared and r["shared"]):
                 continue
             key = (r["subject"], r["predicate"], r["object"])
             if key in seen:
                 continue
+            # 证据闸门：强信号才召回，避免"用户有什么宠物"也返回用户语言
+            raw_subject = re.sub(r"[\s_\-（）()【】\[\]]", "", str(r["subject"] or "")).lower()
+            generic_subject = raw_subject in {"用户", "我", "你", "他", "她", "我们", "他们"}
+            subject_hit = len(raw_subject) >= 2 and raw_subject in norm_q and not generic_subject
+            content_norm = re.sub(r"[\s_\-（）()【】\[\]:：,，。?？]", "",
+                                  str(r["content"] or "")).lower()
+            bigrams = {norm_q[i:i + 2] for i in range(len(norm_q) - 1)}
+            overlap = sum(1 for b in bigrams if b and b in content_norm)
+            sem_score = raw.get("semantic", {}).get(iid, 0.0)
+            kw_score = raw.get("keyword", {}).get(iid, 0.0)
+            vec_score = raw.get("vector", {}).get(iid, 0.0)
+            lex_score = raw.get("lexicon", {}).get(iid, 0.0)
+            alias_hit = any(term in norm_q and val in content_norm
+                            for term, val in self.ALIASES.items())
+            sem_strong = (sem_score >= 0.62 or
+                          (sem_peak >= 0.075 and sem_score >= sem_med + 0.045))
+            strong = (sem_strong or alias_hit or kw_score >= 0.55 or lex_score >= 0.5 or overlap >= 2
+                      or (vec_score >= 0.34 and overlap >= 1) or subject_hit)
+            if not strong:
+                continue
             seen.add(key)
             decay = math.exp(-age_days(r["recorded_at"]) / 120) * (1 + math.log1p(r["access_count"]) * 0.08)
             veracity = VERACITY_WEIGHTS.get(r["veracity"] or "unknown", 0.5)
-            total = base + r["confidence"] * 0.18 + r["trust"] * 0.08 + veracity * 0.12 + decay * 0.08
+            evidence = base * 10.0
+            total = evidence + r["confidence"] * 0.15 + r["trust"] * 0.05 + veracity * 0.05 + decay * 0.05
+            if subject_hit:
+                total += 0.12
+            total += min(0.12, overlap * 0.03)
+            if alias_hit:
+                total += 0.08
             arm_detail = {name: round(raw[name][iid], 3) for name in arms if iid in raw[name]}
-            out.append({"id": iid, "kind": r["kind"], "veracity": r["veracity"],
+            out.append({"id": iid, "kind": r["kind"], "veracity": r["veracity"], "state": r["state"],
                         "text": f"{r['subject']} — {r['predicate']} — {r['object']}".strip(" —"),
                         "confidence": round(r["confidence"], 2), "score": round(total, 4),
-                        "rrf": round(base, 4), "arms": arm_detail,
+                        "rrf": round(base, 4), "arms": arm_detail, "subject_hit": subject_hit,
+                        "overlap": overlap,
                         "tier": r["tier"], "valid_from": r["valid_from"]})
             self.c.execute("UPDATE items SET access_count=access_count+1,last_accessed=? WHERE id=?", (now(), iid))
         self.c.commit()
+        out.sort(key=lambda x: -x["score"])
+        return out[:k]
+
+    EXPAND_PROMPT = """把问题改写成 5 组用于检索记忆的词或同义词/别名，覆盖不同说法。只输出 JSON 数组字符串：
+["词1","词2","词3"]
+问题：{question}
+"""
+
+    LEX_STOP = {"用户", "我", "你", "他", "她", "我们", "他们", "无", "有", "信息", "记录"}
+
+    LEX_PROMPT = """为每条记忆生成 5 个检索关键词/同义词/别名，覆盖不同说法，便于换词召回。只输出 JSON 数组，顺序与输入一致，每项是字符串数组：
+[["词1","词2","词3","词4","词5"]]
+记忆：
+{items}
+"""
+
+    def enrich_lexicon(self, limit=60):
+        rows = list(self.c.execute("""SELECT id,content FROM items WHERE state='active'
+                   AND quarantine=0 AND (lex IS NULL OR lex='') ORDER BY id DESC LIMIT ?""", (limit,)))
+        done = 0
+        for i in range(0, len(rows), 12):
+            chunk = rows[i:i + 12]
+            lines = "\n".join(f"{j+1}. {r['content'][:180]}" for j, r in enumerate(chunk))
+            try:
+                raw = self.parse_json(self.llm(self.LEX_PROMPT.replace("{items}", lines), 800))
+            except Exception:
+                break
+            if not isinstance(raw, list):
+                continue
+            for j, r in enumerate(chunk):
+                terms = raw[j] if j < len(raw) and isinstance(raw[j], list) else []
+                terms = [str(x).strip()[:40] for x in terms
+                         if str(x).strip() and str(x).strip() not in self.LEX_STOP
+                         and len(str(x).strip()) >= 2][:8]
+                if terms:
+                    self.c.execute("UPDATE items SET lex=? WHERE id=?", (jdump(terms), r["id"]))
+                    done += 1
+        self.c.commit()
+        return {"enriched": done}
+
+    def lexicon_scores(self, query, states):
+        q = re.sub(r"[\s_\-（）()【】\[\]:：,，。?？]", "", query).lower()
+        scores = {}
+        for r in self.c.execute(f"SELECT id,lex FROM items WHERE state IN ({','.join('?'*len(states))}) "
+                                "AND quarantine=0 AND lex IS NOT NULL", tuple(states)):
+            try:
+                terms = json.loads(r["lex"]) or []
+            except Exception:
+                continue
+            hits = sum(1 for term in terms
+                       if str(term) not in self.LEX_STOP and str(term).lower() in q)
+            if hits:
+                scores[r["id"]] = min(1.0, 0.5 + 0.12 * hits)
+        return scores
+
+    ANSWERABLE_PROMPT = """判断下面这些记忆候选是否包含回答问题所需的信息。只输出 JSON：
+{"answerable":true|false,"reason":"一句话"}
+问题：{question}
+候选：
+{candidates}
+"""
+
+    def llm_answerable(self, query, results):
+        if not results:
+            return False
+        lines = "\n".join(f"{i+1}. {r['text']}" for i, r in enumerate(results[:5]))
+        try:
+            raw = self.parse_json(self.llm(
+                self.ANSWERABLE_PROMPT.replace("{question}", query).replace("{candidates}", lines), 150))
+        except Exception:
+            return True
+        if isinstance(raw, dict):
+            return bool(raw.get("answerable", True))
+        return True
+
+    def smart_recall(self, query, scope="default", k=K):
+        """先走常规五臂；证据模糊时用一次 LLM 判断可答性；完全无结果才做查询扩展。"""
+        base = self.recall(query, scope, k)
+        if base:
+            stats = getattr(self, "_last_query_stats", {})
+            max_overlap = max((r.get("overlap", 0) for r in base), default=0)
+            if max_overlap <= 1 and stats.get("sem_top", 0) < 0.62:
+                if not self.llm_answerable(query, base):
+                    return []
+            return base
+        return self.expanded_recall(query, scope, k)
+
+
+        """先走常规五臂；完全无结果时才花一次 LLM 做查询扩展。"""
+        base = self.recall(query, scope, k)
+        if base:
+            return base
+        return self.expanded_recall(query, scope, k)
+
+    def expand_terms(self, query):
+        try:
+            raw = self.parse_json(self.llm(
+                self.EXPAND_PROMPT.replace("{question}", query), 200))
+        except Exception:
+            return []
+        if isinstance(raw, list):
+            return [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()][:6]
+        return []
+
+    def expanded_recall(self, query, scope="default", k=K, use_semantic=True):
+        """检索词扩展（chat LLM 出同义词）+ 多路召回 + RRF，缓解换说法召回失败。"""
+        base = self.recall(query, scope, k, use_semantic=use_semantic)
+        terms = self.expand_terms(query)
+        lists = [base]
+        for term in terms:
+            lists.append(self.recall(term, scope, k, use_semantic=False))
+        fused: dict[int, float] = {}
+        detail: dict[int, dict] = {}
+        for qi, lst in enumerate(lists):
+            for rank, f in enumerate(lst, 1):
+                fused[f["id"]] = fused.get(f["id"], 0.0) + (1.4 if qi == 0 else 0.9) / (RRF_K + rank)
+                detail.setdefault(f["id"], {})[f"q{qi}"] = f["score"]
+        out = []
+        terms_all = [t for t in ([query] + terms)
+                     if str(t).strip() and str(t).strip() not in self.LEX_STOP]
+        for iid, score in fused.items():
+            r = self.c.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
+            if not r or r["quarantine"] or r["state"] not in ("active", "superseded"):
+                continue
+            content = str(r["content"] or "").lower()
+            matched = sum(1 for t in terms_all
+                          if len(str(t)) >= 2 and str(t).lower() in content)
+            norm_subject = re.sub(r"[\s_\-（）()【】\[\]]", "", str(r["subject"] or "")).lower()
+            subject_hit = len(norm_subject) >= 2 and norm_subject in re.sub(
+                r"[\s_\-（）()【】\[\]:：,，。?？]", "", query).lower()
+            if matched < 1 and not subject_hit:
+                continue
+            out.append({"id": iid, "kind": r["kind"], "state": r["state"], "veracity": r["veracity"],
+                        "text": f"{r['subject']} — {r['predicate']} — {r['object']}".strip(" —"),
+                        "score": round(score, 4), "rrf": round(score, 4), "arms": {},
+                        "confidence": round(r["confidence"], 2),
+                        "tier": r["tier"], "valid_from": r["valid_from"]})
         out.sort(key=lambda x: -x["score"])
         return out[:k]
 
@@ -1075,6 +1337,12 @@ class Engine:
         out["queue_depth"] = self.queue_depth()
         out["embed_model"] = self.embed_model or None
         out["embed_dim"] = (self.c.execute("SELECT value FROM meta WHERE key='embed_dim'").fetchone() or [None])[0]
+        active = self.c.execute("SELECT count(*) FROM items WHERE state='active'").fetchone()[0]
+        embedded = self.c.execute("SELECT count(*) FROM items WHERE state='active' AND semvec IS NOT NULL").fetchone()[0]
+        out["embed_coverage"] = f"{embedded}/{active}"
+        lexed = self.c.execute("SELECT count(*) FROM items WHERE state='active' AND lex IS NOT NULL").fetchone()[0]
+        out["lexicon_coverage"] = f"{lexed}/{active}"
+        out["last_embed_error"] = self.last_embed_error
         out["tiers"] = {r["tier"]: r["n"] for r in self.c.execute(
             "SELECT tier,count(*) n FROM items WHERE state='active' GROUP BY tier")}
         return out
