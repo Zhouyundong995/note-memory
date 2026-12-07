@@ -132,3 +132,13 @@ v2.1.0 changes driven by the failures: evidence gate separating retrieval eviden
 - 1.2.0: evidence-grounded observations, explicit LLM rerank, local entity resolution, optional LLM schema consolidation.
 - 1.1.0: four-arm RRF retrieval with per-arm scores, veracity weighting, fail-open query temporal constraints, existing-memory-aware additive extraction, canonical `caused_by` edges, BM25 sigmoid normalization. Inspired by source review of mem0, Hindsight, Mnemosyne and MemPalace.
 - 1.0.0: initial release.
+
+## 升级
+
+插件目录就是仓库的工作副本,记忆数据(数据库、config.json)放在 `$HERMES_HOME/notes-memory/`,不在仓库里,所以升级不会碰到已有记忆:
+
+```bash
+git -C "${HERMES_HOME:-$HOME/.hermes}/plugins/notes-memory" pull --ff-only
+```
+
+升级后新开一个会话(或重启 gateway)才会加载新代码。出问题就 `git reset --hard <旧提交>` 回到上一版,再用 `hermes plugins doctor notes-memory` 看状态。
