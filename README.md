@@ -48,13 +48,13 @@ Other environment overrides: `NOTES_MEMORY_TOPK` (default 8), `NOTES_MEMORY_PROM
 
 - **Working memory**: per-session turn buffer, cleared at session end.
 - **Long-term memory**: `items` table with kinds `fact`, `belief`, `episode`, `semantic`, `procedural`, `preference`, `skill`, `intention`.
-- **Fact vs belief**: separate kinds; beliefs carry a `support` evidence array.
+- **Fact vs belief**: separate kinds; beliefs carry a `support` evidence array. A veracity label (`verified` / `observed` / `stated` / `inferred` / `claimed` / `unknown`) is assigned at intake and weights recall.
 - **Confidence & provenance**: `confidence`, `trust`, `source_hash`, provenance metadata.
 - **Temporal knowledge graph**: entities, edges (`causes`, `part_of`, `before`, `after`, `supports`).
 - **Bitemporal data**: `valid_from/to` (when true in the world) and `recorded_at/to` (when the system learned it). Updates close the old row instead of overwriting it.
-- **Write pipeline**: LLM extraction into structured items, schemas, intentions and profile snapshots; same `subject`+`predicate` marks older rows `superseded`.
+- **Write pipeline**: additive LLM extraction into structured items, schemas, intentions and profile snapshots. Existing memories are shown to the extractor with integer ids (anti-hallucination), so it only proposes genuinely new facts; same `subject`+`predicate` deterministically marks older rows `superseded`. Raw turns are kept even when extraction yields nothing. Causal edges are normalized to `caused_by`.
 - **Consolidation**: decay scoring at session end, hot/warm/cold tiers, low-value archiving.
-- **Hybrid retrieval**: trigram FTS5 + local character-trigram vector cosine + bigram fallback + entity/graph expansion + confidence and recency scoring; top-k injected within a character budget.
+- **Hybrid retrieval**: four independent arms (keyword FTS5 + bigram fallback, local character-trigram vector cosine, entity/causal graph expansion, temporal/recency) merged by Reciprocal Rank Fusion with per-arm raw scores kept for explainability. BM25 scores are sigmoid-normalized with query-length-adaptive parameters; top-k is injected within a character budget. Query time constraints (today / yesterday / 2026-12 / last week ...) are parsed fail-open.
 - **Reflection**: cross-memory LLM synthesis with numbered citations.
 - **Forgetting**: reversible `forget` / `restore` through tombstones, plus a full audit log.
 - **Meta-memory**: `notes_stats`, `notes_audit`, confidence and score on every recalled item.
@@ -73,3 +73,7 @@ The "vector" is a deterministic local character-trigram hash, not semantic embed
 ## License
 
 MIT
+## Changelog
+
+- 1.1.0: four-arm RRF retrieval with per-arm scores, veracity weighting, fail-open query temporal constraints, existing-memory-aware additive extraction, canonical `caused_by` edges, BM25 sigmoid normalization. Inspired by source review of mem0, Hindsight, Mnemosyne and MemPalace.
+- 1.0.0: initial release.
