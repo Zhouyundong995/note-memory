@@ -26,6 +26,11 @@ import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
+try:
+    from .framework import migrate as _migrate, describe as _describe_framework, ARM_REGISTRY as _ARM_REGISTRY
+except ImportError:  # standalone import (server.py / direct harness)
+    from framework import migrate as _migrate, describe as _describe_framework, ARM_REGISTRY as _ARM_REGISTRY
+
 DIM = 512
 API = os.environ.get("NOTES_MEMORY_API", "https://api.openai.com/v1/chat/completions")
 MODEL = os.environ.get("NOTES_MEMORY_MODEL", "gpt-4o-mini")
@@ -173,52 +178,7 @@ class Engine:
         c = sqlite3.connect(self.db_path, check_same_thread=False)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA journal_mode=WAL")
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS items(
-          id INTEGER PRIMARY KEY, kind TEXT, subject TEXT, predicate TEXT, object TEXT,
-          content TEXT, scope TEXT DEFAULT 'default', shared INTEGER DEFAULT 0,
-          tier TEXT DEFAULT 'hot', state TEXT DEFAULT 'active',
-          confidence REAL DEFAULT 0.7, stability REAL DEFAULT 0.5,
-          support TEXT DEFAULT '[]', validity TEXT DEFAULT '{}',
-          valid_from TEXT, valid_to TEXT, recorded_at TEXT, recorded_to TEXT,
-          source_ref TEXT, source_hash TEXT, provenance TEXT DEFAULT '{}',
-          modality TEXT DEFAULT 'text', embodied TEXT DEFAULT '{}',
-          vector BLOB, schema_id INTEGER, access_count INTEGER DEFAULT 0,
-          last_accessed TEXT, trust REAL DEFAULT 1.0, quarantine INTEGER DEFAULT 0);
-        CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
-          subject, predicate, object, content, content='items', content_rowid='id',
-          tokenize='trigram');
-        CREATE TABLE IF NOT EXISTS entities(
-          id INTEGER PRIMARY KEY, canonical TEXT UNIQUE, etype TEXT,
-          aliases TEXT DEFAULT '[]', profile TEXT DEFAULT 'default', created TEXT);
-        CREATE TABLE IF NOT EXISTS entity_links(item_id INTEGER, entity_id INTEGER, role TEXT,
-          PRIMARY KEY(item_id,entity_id,role));
-        CREATE TABLE IF NOT EXISTS edges(
-          id INTEGER PRIMARY KEY, src INTEGER, dst INTEGER, relation TEXT,
-          item_id INTEGER, confidence REAL, valid_from TEXT, valid_to TEXT);
-        CREATE TABLE IF NOT EXISTS schemas(id INTEGER PRIMARY KEY, name TEXT UNIQUE,
-          definition TEXT, created TEXT);
-        CREATE TABLE IF NOT EXISTS intents(id INTEGER PRIMARY KEY, content TEXT,
-          due TEXT, status TEXT DEFAULT 'open', scope TEXT DEFAULT 'default', created TEXT);
-        CREATE TABLE IF NOT EXISTS episodes(id INTEGER PRIMARY KEY, session_id TEXT,
-          role TEXT, content TEXT, scope TEXT, created TEXT);
-        CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts TEXT, action TEXT,
-          item_id INTEGER, actor TEXT, detail TEXT, reason TEXT);
-        CREATE TABLE IF NOT EXISTS tombstones(id INTEGER PRIMARY KEY, item_id INTEGER,
-          payload TEXT, reason TEXT, ts TEXT, restored INTEGER DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY, name TEXT,
-          snapshot TEXT, ts TEXT);
-        CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
-        CREATE TABLE IF NOT EXISTS observations(
-          id INTEGER PRIMARY KEY, title TEXT, content TEXT, evidence TEXT,
-          trend TEXT, confidence REAL, scope TEXT DEFAULT 'default',
-          source_ids TEXT, created TEXT);
-        """)
-        cols = {r["name"] for r in c.execute("PRAGMA table_info(items)")}
-        if "veracity" not in cols:
-            c.execute("ALTER TABLE items ADD COLUMN veracity TEXT DEFAULT 'unknown'")
-        if "semvec" not in cols:
-            c.execute("ALTER TABLE items ADD COLUMN semvec BLOB")
+        _migrate(c)
         old = c.execute("SELECT sql FROM sqlite_master WHERE name='items_fts'").fetchone()
         if old and "trigram" not in (old["sql"] or ""):
             c.execute("DROP TABLE items_fts")
@@ -701,9 +661,11 @@ class Engine:
 
         # RRF：score(d) = Σ 1/(k + rank)
         rrf: dict[int, float] = {}
-        for ids in arms.values():
+        weights = {"keyword": 1.4, "semantic": 1.6, "vector": 1.0, "graph": 0.6, "temporal": 0.5}
+        for name, ids in arms.items():
+            w = weights.get(name, _ARM_REGISTRY.get(name, {}).get("weight", 1.0))
             for rank, iid in enumerate(ids, 1):
-                rrf[iid] = rrf.get(iid, 0.0) + 1.0 / (RRF_K + rank)
+                rrf[iid] = rrf.get(iid, 0.0) + w / (RRF_K + rank)
 
         out, seen = [], set()
         for iid, base in rrf.items():
@@ -1094,6 +1056,14 @@ class Engine:
 
     def flush_working(self):
         self.working = []
+
+    def framework(self):
+        d = _describe_framework()
+        d["schema_version_live"] = self.c.execute(
+            "SELECT version FROM schema_meta ORDER BY version DESC LIMIT 1").fetchone()[0]
+        d["embed_model"] = self.embed_model or None
+        d["queue_depth"] = self.queue_depth()
+        return d
 
     def stats(self):
         out = {}
