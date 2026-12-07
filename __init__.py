@@ -47,6 +47,10 @@ TOOLS = [
             {"limit": {"type": "integer"}}, []),
     _schema("notes_queue", "查看异步写入队列深度/刷盘",
             {"flush": {"type": "boolean"}}, []),
+    _schema("notes_framework", "查看记忆架构:版本化 schema、流水线阶段、生命周期、检索臂注册表",
+            {}, []),
+    _schema("notes_eval", "本地无网络检索评测:hits@3 与 MRR",
+            {}, []),
     _schema("notes_observations", "查看反思沉淀出的观察及其证据/趋势",
             {"limit": {"type": "integer"}}, []),
     _schema("notes_rerank", "云端 LLM 对候选记忆逐条打分并剪枝(显式调用,不进自动路径)",
@@ -219,6 +223,11 @@ class NotesMemoryProvider(MemoryProvider):
                 if args.get("flush"):
                     return jdump({"before": depth, **e.flush_queue()})
                 return jdump({"depth": depth})
+            if tool_name == "notes_framework":
+                return jdump(e.framework())
+            if tool_name == "notes_eval":
+                from .eval import run as eval_run
+                return jdump(eval_run())
             if tool_name == "notes_observations":
                 return jdump(e.observations(self.scope, int(args.get("limit", 20))))
             if tool_name == "notes_rerank":
