@@ -48,7 +48,11 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         try:
             if u.path == "/health":
-                return self._send({"ok": True, "provider": "notes-memory", "data": str(E.db_path)})
+                return self._send({"ok": True, "provider": "notes-memory",
+                                   "schema_version": E.framework()["schema_version_live"],
+                                   "data": str(E.db_path)})
+            if u.path == "/framework":
+                return self._send(E.framework())
             if u.path == "/stats":
                 return self._send(E.stats())
             if u.path == "/recall":
