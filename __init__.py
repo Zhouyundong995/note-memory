@@ -32,7 +32,7 @@ TOOLS = [
     _schema("notes_retain", "把文本抽取成结构化长期记忆(事实/信念/实体/因果/意向/图式)",
             {"text": {"type": "string"}, "scope": {"type": "string"}}, ["text"]),
     _schema("notes_recall", "混合检索:关键词+向量+实体图,返回带置信度与时效的 top-k",
-            {"query": {"type": "string"}, "k": {"type": "integer"}}, ["query"]),
+            {"query": {"type": "string"}, "k": {"type": "integer"}, "expand": {"type": "boolean"}}, ["query"]),
     _schema("notes_reflect", "跨记忆反思综合;deep=true 先用云端 LLM 拆查询再多路召回,persist=true 写回有证据的观察",
             {"question": {"type": "string"}, "persist": {"type": "boolean"}, "deep": {"type": "boolean"}}, ["question"]),
     _schema("notes_deep_recall", "云端 LLM 查询分解 + 多路召回 + RRF 合并",
@@ -51,6 +51,8 @@ TOOLS = [
             {}, []),
     _schema("notes_eval", "本地无网络检索评测:hits@3 与 MRR",
             {}, []),
+    _schema("notes_lexicon", "为存量记忆批量生成检索关键词/同义词",
+            {"limit": {"type": "integer"}}, []),
     _schema("notes_observations", "查看反思沉淀出的观察及其证据/趋势",
             {"limit": {"type": "integer"}}, []),
     _schema("notes_rerank", "云端 LLM 对候选记忆逐条打分并剪枝(显式调用,不进自动路径)",
@@ -204,7 +206,9 @@ class NotesMemoryProvider(MemoryProvider):
             if tool_name == "notes_retain":
                 return jdump(e.retain(args["text"], args.get("scope", self.scope), "tool"))
             if tool_name == "notes_recall":
-                return jdump(e.recall(args["query"], self.scope, int(args.get("k", 8))))
+                if args.get("expand"):
+                    return jdump(e.expanded_recall(args["query"], self.scope, int(args.get("k", 8))))
+                return jdump(e.smart_recall(args["query"], self.scope, int(args.get("k", 8))))
             if tool_name == "notes_reflect":
                 return jdump(e.reflect(args["question"], self.scope,
                                        bool(args.get("persist", False)), bool(args.get("deep", False))))
@@ -225,6 +229,8 @@ class NotesMemoryProvider(MemoryProvider):
                 return jdump({"depth": depth})
             if tool_name == "notes_framework":
                 return jdump(e.framework())
+            if tool_name == "notes_lexicon":
+                return jdump(e.enrich_lexicon(int(args.get("limit", 60))))
             if tool_name == "notes_eval":
                 from .eval import run as eval_run
                 return jdump(eval_run())
