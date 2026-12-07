@@ -79,8 +79,15 @@ MIT
 - **Local entity resolution** (Hindsight entity_resolver): trigram + sequence similarity with co-occurrence signals and union-find clustering, canonical chosen by mention count then length; merges links and edges.
 - **LLM schema consolidation**: `notes_consolidate(llm_summary=true)` compresses clusters of 3+ same-schema items into one summary and cools the originals.
 
+
+- **Deep recall**: an LLM decomposes the question into up to three independent sub-queries; each is recalled locally and merged by RRF. Cloud model plans, local index retrieves (Hindsight "think" style).
+- **Meta-memory calibration**: `notes_calibrate` asks the cloud model to re-estimate confidence and veracity for a batch of items; updates are audited.
+- **Procedural memory**: a dedicated extraction prompt stores reusable workflows/tool rules as `procedural` items (mem0-style separate pipeline).
+- **Markdown bootstrap**: `notes_bootstrap` imports an existing notes file into the engine, idempotent by content hash.
+
 ## Changelog
 
+- 1.3.0: LLM query decomposition + deep recall, meta-memory calibration, procedural memory, idempotent markdown bootstrap.
 - 1.2.0: evidence-grounded observations, explicit LLM rerank, local entity resolution, optional LLM schema consolidation.
 - 1.1.0: four-arm RRF retrieval with per-arm scores, veracity weighting, fail-open query temporal constraints, existing-memory-aware additive extraction, canonical `caused_by` edges, BM25 sigmoid normalization. Inspired by source review of mem0, Hindsight, Mnemosyne and MemPalace.
 - 1.0.0: initial release.

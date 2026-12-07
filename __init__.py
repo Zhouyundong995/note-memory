@@ -33,8 +33,16 @@ TOOLS = [
             {"text": {"type": "string"}, "scope": {"type": "string"}}, ["text"]),
     _schema("notes_recall", "混合检索:关键词+向量+实体图,返回带置信度与时效的 top-k",
             {"query": {"type": "string"}, "k": {"type": "integer"}}, ["query"]),
-    _schema("notes_reflect", "跨记忆反思综合,给出带编号依据的答案;persist=true 会把有证据的观察写回长期记忆",
-            {"question": {"type": "string"}, "persist": {"type": "boolean"}}, ["question"]),
+    _schema("notes_reflect", "跨记忆反思综合;deep=true 先用云端 LLM 拆查询再多路召回,persist=true 写回有证据的观察",
+            {"question": {"type": "string"}, "persist": {"type": "boolean"}, "deep": {"type": "boolean"}}, ["question"]),
+    _schema("notes_deep_recall", "云端 LLM 查询分解 + 多路召回 + RRF 合并",
+            {"question": {"type": "string"}}, ["question"]),
+    _schema("notes_calibrate", "云端元记忆校准:重估置信度与 veracity 并写回审计",
+            {"ids": {"type": "array", "items": {"type": "integer"}}}, []),
+    _schema("notes_procedural", "抽取可复用操作流程/工具规则存入程序记忆",
+            {"text": {"type": "string"}}, ["text"]),
+    _schema("notes_bootstrap", "把已有 markdown 笔记幂等导入记忆引擎",
+            {"path": {"type": "string"}}, []),
     _schema("notes_observations", "查看反思沉淀出的观察及其证据/趋势",
             {"limit": {"type": "integer"}}, []),
     _schema("notes_rerank", "云端 LLM 对候选记忆逐条打分并剪枝(显式调用,不进自动路径)",
@@ -190,7 +198,16 @@ class NotesMemoryProvider(MemoryProvider):
             if tool_name == "notes_recall":
                 return jdump(e.recall(args["query"], self.scope, int(args.get("k", 8))))
             if tool_name == "notes_reflect":
-                return jdump(e.reflect(args["question"], self.scope, bool(args.get("persist", False))))
+                return jdump(e.reflect(args["question"], self.scope,
+                                       bool(args.get("persist", False)), bool(args.get("deep", False))))
+            if tool_name == "notes_deep_recall":
+                return jdump(e.deep_recall(args["question"], self.scope))
+            if tool_name == "notes_calibrate":
+                return jdump(e.calibrate(self.scope, args.get("ids")))
+            if tool_name == "notes_procedural":
+                return jdump(e.procedural(args["text"], self.scope))
+            if tool_name == "notes_bootstrap":
+                return jdump(e.bootstrap(args.get("path", "/root/notes/memory.md"), self.scope))
             if tool_name == "notes_observations":
                 return jdump(e.observations(self.scope, int(args.get("limit", 20))))
             if tool_name == "notes_rerank":

@@ -295,6 +295,23 @@ class Engine:
 主题：{question}
 """
 
+    DECOMPOSE_PROMPT = """把一个复杂问题拆成最多 3 个互相独立、可单独检索的子问题,用于从记忆库找证据。只输出 JSON 数组字符串:
+["子问题1","子问题2"]
+问题：{question}
+"""
+
+    CALIBRATE_PROMPT = """逐条评估记忆的可信度与证据强度。只输出 JSON 数组,顺序与输入一致:
+[{"id":1,"confidence":0.0-1.0,"veracity":"verified|observed|stated|inferred|claimed|unknown","reason":"一句话"}]
+记忆：
+{items}
+"""
+
+    PROCEDURAL_PROMPT = """从文本中抽取可复用的操作流程(步骤/工具调用规则),只输出 JSON:
+{"items":[{"subject":"流程名","predicate":"步骤/规则","object":"具体做法","confidence":0.0-1.0,"entities":[{"name":"工具或概念名","type":"tool|concept"}]}]}
+没有就返回空数组。文本：
+{text}
+"""
+
     RERANK_PROMPT = """对每条候选记忆打一个 0-1 的相关性分(1=直接回答,0=无关),并决定是否保留。只输出 JSON 数组，顺序与输入一致：
 [{"id":1,"score":0.0-1.0,"keep":true|false}]
 问题：{query}
@@ -341,8 +358,9 @@ class Engine:
           modality,embodied,vector,trust,veracity)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (kind, s, p, o, content, scope, conf, jdump(it.get("support") or []), jdump(validity),
-             vfrom, vto, now(), it.get("source_ref"), hashlib.sha256(raw.encode()).hexdigest()[:16],
-             jdump({"actor": actor, "via": "llm-extract"}), it.get("modality", "text"),
+             vfrom, vto, now(), it.get("source_ref"), str(it.get("source_hash") or hashlib.sha256(raw.encode()).hexdigest()[:16]),
+             jdump({"actor": actor, "via": "llm-extract"}),
+             it.get("modality", "text"),
              jdump(it.get("embodied") or {}), packvec(vectorize(content)), trust,
              clamp_veracity(it.get("veracity"))))
         iid = cur.lastrowid
@@ -568,17 +586,23 @@ class Engine:
         out.sort(key=lambda x: -x["score"])
         return out[:k]
 
-    def reflect(self, question, scope="default", persist=False):
-        facts = self.recall(question, scope, K + 4)
+    def reflect(self, question, scope="default", persist=False, deep=False):
+        queries = [question]
+        if deep:
+            d = self.deep_recall(question, scope)
+            queries = d["queries"]
+            facts = d["results"]
+        else:
+            facts = self.recall(question, scope, K + 4)
         if not facts:
-            return {"answer": "记忆库里没有相关内容。", "used": [], "observations": []}
+            return {"answer": "记忆库里没有相关内容。", "used": [], "observations": [], "queries": queries}
         block = "\n".join(f"[{f['id']}] {f['text']} ({f['kind']}, 置信 {f['confidence']}, 生效 {f['valid_from'] or '未标注'})"
                           for f in facts)
         answer = self.llm(self.REFLECT.format(facts=block, question=question), 1000)
         saved = []
         if persist:
             saved = self.save_observations(question, facts, scope)
-        return {"answer": answer, "used": [f["id"] for f in facts], "observations": saved}
+        return {"answer": answer, "used": [f["id"] for f in facts], "observations": saved, "queries": queries}
 
     @staticmethod
     def compute_trend(dates):
@@ -665,6 +689,104 @@ class Engine:
                 out.append({"id": r["id"], "text": r["content"], "score": round(score, 3)})
         out.sort(key=lambda x: -x["score"])
         return out
+
+    def deep_recall(self, question, scope="default", per_k=6, k=K):
+        """LLM 查询分解 + 多路召回 + RRF 合并（云端做规划，本地做融合）。"""
+        raw = self.parse_json(self.llm(
+            self.DECOMPOSE_PROMPT.replace("{question}", question), 250))
+        subs = [str(x) for x in raw if isinstance(x, str)][:3] if isinstance(raw, list) else []
+        queries = [question] + [q for q in subs if q.strip() and q != question]
+        lists = [self.recall(q, scope, per_k) for q in queries]
+        fused: dict[int, float] = {}
+        detail: dict[int, dict] = {}
+        for qi, lst in enumerate(lists):
+            for rank, f in enumerate(lst, 1):
+                fused[f["id"]] = fused.get(f["id"], 0.0) + 1.0 / (RRF_K + rank)
+                detail.setdefault(f["id"], {})[f"q{qi}"] = f["score"]
+        out = []
+        for iid, score in fused.items():
+            r = self.c.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
+            if not r or r["state"] != "active" or r["quarantine"]:
+                continue
+            out.append({"id": iid, "kind": r["kind"],
+                        "text": f"{r['subject']} — {r['predicate']} — {r['object']}".strip(" —"),
+                        "score": round(score, 4), "queries": detail[iid],
+                        "veracity": r["veracity"], "confidence": round(r["confidence"], 2)})
+        out.sort(key=lambda x: -x["score"])
+        return {"queries": queries, "results": out[:k]}
+
+    def calibrate(self, scope="default", ids=None):
+        """云端元记忆校准：重估置信度与 veracity，写回并审计。"""
+        rows = []
+        if ids:
+            for iid in ids[:20]:
+                r = self.c.execute("SELECT id,scope,state,content,confidence,veracity,support FROM items WHERE id=?", (int(iid),)).fetchone()
+                if r and r["scope"] == scope and r["state"] == "active":
+                    rows.append(r)
+        else:
+            rows = list(self.c.execute("""SELECT id,scope,state,content,confidence,veracity,support FROM items
+                      WHERE scope=? AND state='active' AND quarantine=0 ORDER BY id DESC LIMIT 20""", (scope,)))
+        if not rows:
+            return {"calibrated": 0}
+        lines = "\n".join(f"{i+1}. {r['content'][:160]} (support={r['support']})" for i, r in enumerate(rows))
+        raw = self.parse_json(self.llm(
+            self.CALIBRATE_PROMPT.replace("{items}", lines), 900))
+        scores = raw if isinstance(raw, list) else []
+        changed = 0
+        for idx, r in enumerate(rows):
+            v = scores[idx] if idx < len(scores) and isinstance(scores[idx], dict) else {}
+            try:
+                conf = float(v.get("confidence", r["confidence"]) or r["confidence"])
+            except (TypeError, ValueError):
+                conf = r["confidence"]
+            conf = max(0.0, min(1.0, conf))
+            ver = clamp_veracity(v.get("veracity", r["veracity"]))
+            if abs(conf - r["confidence"]) > 0.001 or ver != r["veracity"]:
+                self.c.execute("UPDATE items SET confidence=?,veracity=? WHERE id=?", (conf, ver, r["id"]))
+                self.audit("calibrate", r["id"], f"conf {r['confidence']}->{conf}, veracity {r['veracity']}->{ver}",
+                           "meta-memory", str(v.get("reason", ""))[:200])
+                changed += 1
+        self.c.commit()
+        return {"calibrated": changed, "candidates": len(rows)}
+
+    def procedural(self, text, scope="default"):
+        """专用流程记忆抽取（mem0 的 procedural memory 思路）。"""
+        prompt = self.PROCEDURAL_PROMPT.replace("{text}", text[:5000])
+        raw = self.parse_json(self.llm(prompt, 900))
+        items = raw.get("items", []) if isinstance(raw, dict) else []
+        added = []
+        for it in items if isinstance(items, list) else []:
+            if not isinstance(it, dict):
+                continue
+            iid = self.insert_item(it, scope, "procedural", trust=1.0)
+            if iid:
+                added.append(iid)
+        self.c.commit()
+        return {"added": added}
+
+    def bootstrap(self, path="/root/notes/memory.md", scope="default"):
+        """把已有笔记导入引擎；按 source_hash 幂等，重复调用不会写重。"""
+        try:
+            text = open(path, encoding="utf-8").read()
+        except OSError as e:
+            return {"ok": False, "error": str(e)}
+        added, skipped = 0, 0
+        for line in text.splitlines():
+            s = line.strip()
+            if not s.startswith("- ") or len(s) < 8:
+                continue
+            content = s[2:].strip()
+            digest = hashlib.sha256(content.encode()).hexdigest()[:16]
+            if self.c.execute("SELECT 1 FROM items WHERE source_hash=?", (digest,)).fetchone():
+                skipped += 1
+                continue
+            self.insert_item({"kind": "semantic", "subject": "笔记", "predicate": "记录",
+                              "object": content[:2000], "confidence": 0.85, "veracity": "stated",
+                              "entities": [], "source_hash": digest}, scope, "bootstrap", trust=1.0)
+            self.c.execute("UPDATE items SET source_ref=? WHERE source_hash=?", (path, digest))
+            added += 1
+        self.c.commit()
+        return {"ok": True, "added": added, "skipped": skipped}
 
     def resolve_entities(self, threshold=0.82, cooccur_min=2):
         """本地实体消歧：trigram 相似度 + 共现信号 + union-find（Hindsight 思路）。"""
