@@ -20,7 +20,9 @@ Create `$HERMES_HOME/notes-memory/config.json`:
 {
   "api": "https://api.openai.com/v1/chat/completions",
   "model": "gpt-4o-mini",
-  "key_env": "OPENAI_API_KEY"
+  "key_env": "OPENAI_API_KEY",
+  "embed_api": "https://api.openai.com/v1/embeddings",
+  "embed_model": "text-embedding-3-small"
 }
 ```
 
@@ -85,8 +87,14 @@ MIT
 - **Procedural memory**: a dedicated extraction prompt stores reusable workflows/tool rules as `procedural` items (mem0-style separate pipeline).
 - **Markdown bootstrap**: `notes_bootstrap` imports an existing notes file into the engine, idempotent by content hash.
 
+
+- **Real semantic vectors**: if the configured endpoint exposes `/embeddings`, the engine stores true semantic vectors locally (bge-m3, text-embedding-3-small, etc.) and adds a `semantic` retrieval arm. Without it, the trigram-hash vector remains the fallback.
+- **Durable async writes**: turn extraction goes to a local `queue.jsonl` spool and a single worker thread, so a slow LLM call or process exit cannot silently lose a turn; `notes_queue` inspects/flushes it.
+- **Self-hosted HTTP API**: `python server.py` exposes `127.0.0.1:8765` with `/health`, `/stats`, `/recall`, `/retain`, `/reflect`, `/embed`, `/calibrate`, `/observations`, `/queue`. Binds loopback only, no auth — do not expose it to a network.
+
 ## Changelog
 
+- 1.4.0: real semantic embeddings via `/embeddings`, durable async write queue, local HTTP API server, embedding backfill tool.
 - 1.3.0: LLM query decomposition + deep recall, meta-memory calibration, procedural memory, idempotent markdown bootstrap.
 - 1.2.0: evidence-grounded observations, explicit LLM rerank, local entity resolution, optional LLM schema consolidation.
 - 1.1.0: four-arm RRF retrieval with per-arm scores, veracity weighting, fail-open query temporal constraints, existing-memory-aware additive extraction, canonical `caused_by` edges, BM25 sigmoid normalization. Inspired by source review of mem0, Hindsight, Mnemosyne and MemPalace.
