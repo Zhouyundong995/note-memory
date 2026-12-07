@@ -1,0 +1,208 @@
+"""notes-memory: 本地存储 + 云端 LLM 的顶尖笔记记忆插件。"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+
+from agent.memory_provider import MemoryProvider
+
+from .engine import Engine, KEY_ENV, jdump
+
+
+def _schema(name, desc, props, required):
+    return {"name": name, "description": desc,
+            "parameters": {"type": "object", "properties": props, "required": required}}
+
+
+TOOLS = [
+    _schema("notes_retain", "把文本抽取成结构化长期记忆(事实/信念/实体/因果/意向/图式)",
+            {"text": {"type": "string"}, "scope": {"type": "string"}}, ["text"]),
+    _schema("notes_recall", "混合检索:关键词+向量+实体图,返回带置信度与时效的 top-k",
+            {"query": {"type": "string"}, "k": {"type": "integer"}}, ["query"]),
+    _schema("notes_reflect", "跨记忆反思综合,给出带编号依据的答案",
+            {"question": {"type": "string"}}, ["question"]),
+    _schema("notes_forget", "可逆遗忘:移入 tombstone,可 restore",
+            {"item_id": {"type": "integer"}, "reason": {"type": "string"}}, ["item_id"]),
+    _schema("notes_restore", "恢复一条被遗忘的记忆",
+            {"item_id": {"type": "integer"}}, ["item_id"]),
+    _schema("notes_intent", "登记前瞻意图/待办",
+            {"content": {"type": "string"}, "due": {"type": "string"}}, ["content"]),
+    _schema("notes_intent_done", "完成一个前瞻意图",
+            {"intent_id": {"type": "integer"}}, ["intent_id"]),
+    _schema("notes_share", "把一条记忆标记为跨 scope 共享",
+            {"item_id": {"type": "integer"}}, ["item_id"]),
+    _schema("notes_profile", "查看用户画像演化快照", {}, []),
+    _schema("notes_audit", "查看审计日志(安全治理/可追溯)",
+            {"limit": {"type": "integer"}, "item_id": {"type": "integer"}}, []),
+    _schema("notes_stats", "记忆库状态:条数、层级、隔离域、隔离区",
+            {}, []),
+]
+
+
+class NotesMemoryProvider(MemoryProvider):
+    def __init__(self):
+        self.engine = None
+        self.session_id = ""
+        self.scope = "default"
+        self.read_only = False
+        self.auto_retain = os.environ.get("NOTES_MEMORY_AUTO_RETAIN", "1") != "0"
+        self._threads: list[threading.Thread] = []
+
+    @property
+    def name(self) -> str:
+        return "notes-memory"
+
+    def is_available(self) -> bool:
+        if os.environ.get(KEY_ENV):
+            return True
+        for base in (os.environ.get("HERMES_HOME"), str(Path.home() / ".hermes")):
+            if not base:
+                continue
+            try:
+                if (Path(base) / ".env").exists():
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def unavailable_reason(self) -> str:
+        return f"notes-memory 需要 {KEY_ENV}（写在 ~/.hermes/.env）"
+
+    def system_prompt_block(self) -> str:
+        return ("Notes memory: all durable facts live in a local indexed store; "
+                "recall is auto-injected before each turn. Use notes_reflect for cross-memory "
+                "synthesis, notes_retain to record durable facts, notes_forget/notes_restore "
+                "for reversible forgetting, notes_audit for provenance.")
+
+    def initialize(self, session_id: str, **kwargs) -> None:
+        base = kwargs.get("hermes_home") or os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+        self.engine = Engine(Path(base))
+        self.session_id = session_id
+        ctx = kwargs.get("agent_context", "primary")
+        self.read_only = ctx not in ("primary", "", None)
+        ident = kwargs.get("agent_identity")
+        if isinstance(ident, dict):
+            ident = ident.get("id") or ident.get("name")
+        self.scope = str(ident or kwargs.get("user_id") or "default")
+
+    def _bg(self, fn):
+        t = threading.Thread(target=fn, daemon=True)
+        self._threads.append(t)
+        t.start()
+
+    # -- 检索与注入 --
+    def prefetch(self, query: str, *, session_id: str = "") -> str:
+        if not self.engine or not query:
+            return ""
+        try:
+            return self.engine.context(query, self.scope)
+        except Exception:
+            return ""
+
+    def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
+        if self.engine and query:
+            try:
+                self.engine.context(query, self.scope)
+            except Exception:
+                pass
+
+    # -- 写入 --
+    def sync_turn(self, user_content, assistant_content, *, session_id="", messages=None, turn_author=None) -> None:
+        if not self.engine or self.read_only or not self.auto_retain:
+            return
+        text = f"User: {str(user_content)[:4000]}\nAssistant: {str(assistant_content)[:4000]}"
+        self.engine.add_turn("user", str(user_content), session_id, self.scope)
+        self.engine.add_turn("assistant", str(assistant_content), session_id, self.scope)
+        self._bg(lambda: self.engine.retain(text, self.scope, "turn-sync", source_ref=session_id))
+
+    def on_delegation(self, task, result, *, child_session_id="", **kwargs) -> None:
+        if not self.engine or self.read_only:
+            return
+        scope = f"agent:{child_session_id or 'child'}"
+        self._bg(lambda: self.engine.retain(
+            f"Delegation task: {task}\nResult: {str(result)[:3000]}", scope, "delegation", verify=False))
+
+    def on_memory_write(self, action, target, content, metadata=None) -> None:
+        if not self.engine or self.read_only:
+            return
+        try:
+            self.engine.insert_item(
+                {"kind": "semantic", "subject": f"builtin-{target}", "predicate": action,
+                 "object": str(content)[:2000], "confidence": 0.95, "entities": []},
+                self.scope, "builtin-memory", trust=1.0)
+            self.engine.c.commit()
+        except Exception:
+            pass
+
+    def on_session_end(self, messages) -> None:
+        if not self.engine:
+            return
+        try:
+            if not self.read_only:
+                self.engine.consolidate(self.scope)
+        except Exception:
+            pass
+        self.engine.flush_working()
+
+    def on_pre_compress(self, messages) -> str:
+        if not self.engine:
+            return ""
+        try:
+            return self.engine.context(" ".join(str(m.get("content", ""))[:300] for m in messages[-8:]),
+                                       self.scope)[:600]
+        except Exception:
+            return ""
+
+    # -- 工具 --
+    def get_tool_schemas(self):
+        return TOOLS
+
+    def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
+        if not self.engine:
+            return jdump({"ok": False, "error": "provider not initialized"})
+        e = self.engine
+        try:
+            if tool_name == "notes_retain":
+                return jdump(e.retain(args["text"], args.get("scope", self.scope), "tool"))
+            if tool_name == "notes_recall":
+                return jdump(e.recall(args["query"], self.scope, int(args.get("k", 8))))
+            if tool_name == "notes_reflect":
+                return jdump(e.reflect(args["question"], self.scope))
+            if tool_name == "notes_forget":
+                return jdump(e.forget(int(args["item_id"]), args.get("reason", "user"), self.scope))
+            if tool_name == "notes_restore":
+                return jdump(e.restore(int(args["item_id"])))
+            if tool_name == "notes_intent":
+                e.c.execute("INSERT INTO intents(content,due,scope,created) VALUES(?,?,?,?)",
+                            (args["content"], args.get("due") or None, self.scope, __import__("datetime").datetime.now().isoformat()))
+                e.audit("intent_add", None, args["content"][:200], "tool")
+                e.c.commit()
+                return jdump({"ok": True})
+            if tool_name == "notes_intent_done":
+                return jdump(e.complete_intent(int(args["intent_id"])))
+            if tool_name == "notes_share":
+                e.c.execute("UPDATE items SET shared=1 WHERE id=?", (int(args["item_id"]),))
+                e.audit("share", int(args["item_id"]), "", "tool")
+                e.c.commit()
+                return jdump({"ok": True})
+            if tool_name == "notes_profile":
+                return jdump(e.profile_history())
+            if tool_name == "notes_audit":
+                return jdump(e.audit_log(int(args.get("limit", 20)),
+                                         args.get("item_id") and int(args["item_id"])))
+            if tool_name == "notes_stats":
+                return jdump(e.stats())
+        except Exception as ex:
+            return jdump({"ok": False, "error": f"{type(ex).__name__}: {ex}"})
+        return jdump({"ok": False, "error": f"unknown tool {tool_name}"})
+
+    def shutdown(self) -> None:
+        if self.engine:
+            self.engine.close()
+            self.engine = None
+
+
+def register(ctx):
+    ctx.register_memory_provider(NotesMemoryProvider())
