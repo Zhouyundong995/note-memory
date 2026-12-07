@@ -11,6 +11,18 @@ from agent.memory_provider import MemoryProvider
 from .engine import Engine, KEY_ENV, jdump
 
 
+def _key_env(hermes_home) -> str:
+    try:
+        cfg = json.loads((Path(hermes_home) / "notes-memory" / "config.json").read_text()) or {}
+        return str(cfg.get("key_env") or KEY_ENV)
+    except Exception:
+        return KEY_ENV
+
+
+def _hermes_home():
+    return os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+
+
 def _schema(name, desc, props, required):
     return {"name": name, "description": desc,
             "parameters": {"type": "object", "properties": props, "required": required}}
@@ -55,7 +67,8 @@ class NotesMemoryProvider(MemoryProvider):
         return "notes-memory"
 
     def is_available(self) -> bool:
-        if os.environ.get(KEY_ENV):
+        key_env = _key_env(_hermes_home())
+        if os.environ.get(key_env):
             return True
         for base in (os.environ.get("HERMES_HOME"), str(Path.home() / ".hermes")):
             if not base:
@@ -68,7 +81,7 @@ class NotesMemoryProvider(MemoryProvider):
         return False
 
     def unavailable_reason(self) -> str:
-        return f"notes-memory 需要 {KEY_ENV}（写在 ~/.hermes/.env）"
+        return f"notes-memory 需要 {_key_env(_hermes_home())}（写在 $HERMES_HOME/.env）"
 
     def system_prompt_block(self) -> str:
         return ("Notes memory: all durable facts live in a local indexed store; "

@@ -1,5 +1,7 @@
 # notes-memory
 
+A local-first structured memory provider for [Hermes Agent](https://github.com/NousResearch/hermes-agent). All memory data stays on your machine (SQLite); only the language-model calls go to whatever OpenAI-compatible endpoint **you** configure.
+
 ## Install
 
 ```bash
@@ -8,37 +10,66 @@ git clone https://github.com/Zhouyundong995/note-memory.git \
 hermes config set memory.provider notes-memory
 ```
 
-Requires a Hermes installation and an OpenAI-compatible LLM endpoint credential (default: WorkBuddy local proxy + `WORKBUDDY_API_KEY`).
+The provider ships no model, no API key and no hosted service. You choose the endpoint, model and credential.
 
-数据全部在 `$HERMES_HOME/notes-memory/memory.db`（SQLite，WAL），推理走云端 OpenAI 兼容 API（默认 WorkBuddy `127.0.0.1:7864`，模型 `cn:hy4flash-free`）。
+## Configure
 
-## 启用
+Create `$HERMES_HOME/notes-memory/config.json`:
 
-```bash
-hermes config set memory.provider notes-memory
+```json
+{
+  "api": "https://api.openai.com/v1/chat/completions",
+  "model": "gpt-4o-mini",
+  "key_env": "OPENAI_API_KEY"
+}
 ```
 
-`WORKBUDDY_API_KEY` 从 `~/.hermes/.env` 读取，不写库、不打印。
+| key | meaning |
+| --- | --- |
+| `api` | Any OpenAI-compatible `/chat/completions` URL |
+| `model` | Any chat model id your endpoint accepts |
+| `key_env` | Name of the environment variable holding the API key; the value is read from `$HERMES_HOME/.env` or the process environment |
 
-## 覆盖的能力
+The key itself is never written to the database, config file, or logs. If no config file exists, the provider falls back to `NOTES_MEMORY_API`, `NOTES_MEMORY_MODEL`, `NOTES_MEMORY_KEY_ENV`, whose built-in defaults are the OpenAI endpoint, `gpt-4o-mini` and `OPENAI_API_KEY`.
 
-- 工作记忆：本会话 turn 缓冲，会话结束清空
-- 长期记忆：`items` 表，kind 区分 fact / belief / episode / semantic / procedural / preference / skill / intention
-- 事实 vs 信念：kind 分离，belief 带 support 证据数组
-- 置信度与来源：confidence / trust / provenance / source_hash
-- 时序知识图谱：entities + edges（causal / part_of / before / after / supports）
-- 双时态：valid_from/to（世界时间）与 recorded_at/to（系统时间），更新封口旧记录
-- 写入抽取：LLM 抽结构化项 + 图式 + 意向 + 画像演化
-- 去重合并：同 subject+predicate 的旧项标记 superseded
-- 摘要压缩 / 巩固：会话结束按衰减评分分层 hot/warm/cold，低价值归档
-- 混合检索：trigram FTS5 + 字符 trigram 向量余弦 + bigram LIKE + 实体图/因果边扩展 + 置信/新鲜度打分，top-k 在字符预算内注入
-- 反思：跨记忆 LLM 综合，带编号依据
-- 遗忘淘汰 / 冷热分层 / 可逆遗忘：state + tombstone + restore
-- 元记忆：工具层暴露 stats / audit / 置信度，检索结果带分数和时效
-- 安全治理：intake LLM 信誉评分 + 注入/密钥正则隔离 + 全量审计日志
-- 多 Agent 隔离与共享：scope + shared 标记
-- 多模态 / 具身 / 参数化 / 潜在：数据字段预留（modality / embodied / vector），不伪造实际能力
+Examples of `api` values (all just OpenAI-compatible endpoints):
 
-## 环境变量
+- a hosted provider's OpenAI-compatible gateway
+- a self-hosted server exposing `/v1/chat/completions` (llama.cpp, vLLM, Ollama-compatible proxies)
+- a local model proxy
 
-`NOTES_MEMORY_API`、`NOTES_MEMORY_MODEL`、`NOTES_MEMORY_KEY_ENV`、`NOTES_MEMORY_TOPK`（默认 8）、`NOTES_MEMORY_PROMPT_CHARS`（默认 1800）、`NOTES_MEMORY_AUTO_RETAIN`（默认 1）。
+Other environment overrides: `NOTES_MEMORY_TOPK` (default 8), `NOTES_MEMORY_PROMPT_CHARS` (default 1800), `NOTES_MEMORY_AUTO_RETAIN` (default 1). Environment variables win over `config.json`.
+
+## Where data lives
+
+`$HERMES_HOME/notes-memory/memory.db` — SQLite in WAL mode. The database is created on first use and is never uploaded anywhere.
+
+## What it covers
+
+- **Working memory**: per-session turn buffer, cleared at session end.
+- **Long-term memory**: `items` table with kinds `fact`, `belief`, `episode`, `semantic`, `procedural`, `preference`, `skill`, `intention`.
+- **Fact vs belief**: separate kinds; beliefs carry a `support` evidence array.
+- **Confidence & provenance**: `confidence`, `trust`, `source_hash`, provenance metadata.
+- **Temporal knowledge graph**: entities, edges (`causes`, `part_of`, `before`, `after`, `supports`).
+- **Bitemporal data**: `valid_from/to` (when true in the world) and `recorded_at/to` (when the system learned it). Updates close the old row instead of overwriting it.
+- **Write pipeline**: LLM extraction into structured items, schemas, intentions and profile snapshots; same `subject`+`predicate` marks older rows `superseded`.
+- **Consolidation**: decay scoring at session end, hot/warm/cold tiers, low-value archiving.
+- **Hybrid retrieval**: trigram FTS5 + local character-trigram vector cosine + bigram fallback + entity/graph expansion + confidence and recency scoring; top-k injected within a character budget.
+- **Reflection**: cross-memory LLM synthesis with numbered citations.
+- **Forgetting**: reversible `forget` / `restore` through tombstones, plus a full audit log.
+- **Meta-memory**: `notes_stats`, `notes_audit`, confidence and score on every recalled item.
+- **Safety**: batch intake trust scoring, injection/secret pattern quarantine, provenance.
+- **Multi-agent**: `scope` isolation plus explicit `shared` marking.
+- **Multimodal / embodied / parametric / latent**: schema fields only (`modality`, `embodied`, `vector`); no fabricated capabilities.
+
+## Tools
+
+`notes_retain`, `notes_recall`, `notes_reflect`, `notes_forget`, `notes_restore`, `notes_intent`, `notes_intent_done`, `notes_share`, `notes_profile`, `notes_audit`, `notes_stats`.
+
+## Honest limits
+
+The "vector" is a deterministic local character-trigram hash, not semantic embeddings. Entity resolution is string normalization, not probabilistic. Short one-shot processes may exit before a background retain finishes. These are known boundaries, not implemented features.
+
+## License
+
+MIT

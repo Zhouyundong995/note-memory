@@ -27,9 +27,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 DIM = 512
-API = os.environ.get("NOTES_MEMORY_API", "http://127.0.0.1:7864/v1/chat/completions")
-MODEL = os.environ.get("NOTES_MEMORY_MODEL", "cn:hy4flash-free")
-KEY_ENV = os.environ.get("NOTES_MEMORY_KEY_ENV", "WORKBUDDY_API_KEY")
+API = os.environ.get("NOTES_MEMORY_API", "https://api.openai.com/v1/chat/completions")
+MODEL = os.environ.get("NOTES_MEMORY_MODEL", "gpt-4o-mini")
+KEY_ENV = os.environ.get("NOTES_MEMORY_KEY_ENV", "OPENAI_API_KEY")
 MAX_PROMPT_CHARS = int(os.environ.get("NOTES_MEMORY_PROMPT_CHARS", "1800"))
 K = int(os.environ.get("NOTES_MEMORY_TOPK", "8"))
 
@@ -74,13 +74,13 @@ def cosine(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b))
 
 
-def api_key(hermes_home: Path) -> str:
-    k = os.environ.get(KEY_ENV, "")
+def api_key(hermes_home: Path, key_env: str = KEY_ENV) -> str:
+    k = os.environ.get(key_env, "")
     if k:
         return k
     try:
         for line in (hermes_home / ".env").read_text().splitlines():
-            if line.strip().startswith(KEY_ENV + "="):
+            if line.strip().startswith(key_env + "="):
                 return line.split("=", 1)[1].strip().strip('"').strip("'")
     except OSError:
         pass
@@ -93,7 +93,17 @@ class Engine:
         self.dir = self.home / "notes-memory"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.dir / "memory.db"
-        self.key = api_key(self.home)
+        cfg = {}
+        cfg_path = self.dir / "config.json"
+        if cfg_path.exists():
+            try:
+                cfg = json.loads(cfg_path.read_text()) or {}
+            except Exception:
+                cfg = {}
+        self.api = str(cfg.get("api") or API)
+        self.model = str(cfg.get("model") or MODEL)
+        self.key_env = str(cfg.get("key_env") or KEY_ENV)
+        self.key = api_key(self.home, self.key_env)
         self.lock = threading.RLock()
         self.c = self._connect()
         self.working: list[dict] = []          # 工作记忆：本会话 turn 缓冲
@@ -156,10 +166,10 @@ class Engine:
 
     # ---------- LLM ----------
     def llm(self, prompt: str, max_tokens: int = 1200) -> str:
-        body = json.dumps({"model": MODEL,
+        body = json.dumps({"model": self.model,
                            "messages": [{"role": "user", "content": prompt}],
                            "max_tokens": max_tokens, "temperature": 0}).encode()
-        req = urllib.request.Request(API, data=body, headers={
+        req = urllib.request.Request(self.api, data=body, headers={
             "Content-Type": "application/json", "Authorization": "Bearer " + self.key})
         for attempt in range(2):
             try:
