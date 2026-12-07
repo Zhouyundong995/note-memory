@@ -73,7 +73,14 @@ The "vector" is a deterministic local character-trigram hash, not semantic embed
 ## License
 
 MIT
+
+- **Evidence-grounded observations** (Hindsight mental models): `notes_reflect(..., persist=true)` writes back observations whose evidence cites exact fact ids and quotes; each observation carries a computed trend (`rising` / `stable` / `falling` / `unknown`) from evidence timestamps.
+- **LLM reranking** (Hindsight decision-model reranker): explicit `notes_rerank` scores/prunes candidates with one cloud call; not on the automatic path.
+- **Local entity resolution** (Hindsight entity_resolver): trigram + sequence similarity with co-occurrence signals and union-find clustering, canonical chosen by mention count then length; merges links and edges.
+- **LLM schema consolidation**: `notes_consolidate(llm_summary=true)` compresses clusters of 3+ same-schema items into one summary and cools the originals.
+
 ## Changelog
 
+- 1.2.0: evidence-grounded observations, explicit LLM rerank, local entity resolution, optional LLM schema consolidation.
 - 1.1.0: four-arm RRF retrieval with per-arm scores, veracity weighting, fail-open query temporal constraints, existing-memory-aware additive extraction, canonical `caused_by` edges, BM25 sigmoid normalization. Inspired by source review of mem0, Hindsight, Mnemosyne and MemPalace.
 - 1.0.0: initial release.

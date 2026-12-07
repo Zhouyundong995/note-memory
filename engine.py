@@ -201,6 +201,10 @@ class Engine:
           payload TEXT, reason TEXT, ts TEXT, restored INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY, name TEXT,
           snapshot TEXT, ts TEXT);
+        CREATE TABLE IF NOT EXISTS observations(
+          id INTEGER PRIMARY KEY, title TEXT, content TEXT, evidence TEXT,
+          trend TEXT, confidence REAL, scope TEXT DEFAULT 'default',
+          source_ids TEXT, created TEXT);
         """)
         cols = {r["name"] for r in c.execute("PRAGMA table_info(items)")}
         if "veracity" not in cols:
@@ -282,6 +286,20 @@ class Engine:
 事实：
 {facts}
 问题：{question}
+"""
+
+    OBSERVE_PROMPT = """把下面事实综合成"观察"(模式/偏好/信念)。每条观察必须给出证据引用:fact_id 必须是给定编号,quote 必须接近事实原文。只输出 JSON：
+{"observations":[{"title":"5-10 字标题","content":"具体说明","evidence":[{"fact_id":1,"quote":"原文片段"}]}]}
+事实：
+{facts}
+主题：{question}
+"""
+
+    RERANK_PROMPT = """对每条候选记忆打一个 0-1 的相关性分(1=直接回答,0=无关),并决定是否保留。只输出 JSON 数组，顺序与输入一致：
+[{"id":1,"score":0.0-1.0,"keep":true|false}]
+问题：{query}
+候选：
+{candidates}
 """
 
     COMPRESS = """把下面同一主题的多条记忆压成一条图式(schema)描述，保留全部仍成立的关键点，丢弃被推翻的旧说法。只输出一句话：
@@ -550,14 +568,162 @@ class Engine:
         out.sort(key=lambda x: -x["score"])
         return out[:k]
 
-    def reflect(self, question, scope="default"):
+    def reflect(self, question, scope="default", persist=False):
         facts = self.recall(question, scope, K + 4)
         if not facts:
-            return {"answer": "记忆库里没有相关内容。", "used": []}
+            return {"answer": "记忆库里没有相关内容。", "used": [], "observations": []}
         block = "\n".join(f"[{f['id']}] {f['text']} ({f['kind']}, 置信 {f['confidence']}, 生效 {f['valid_from'] or '未标注'})"
                           for f in facts)
-        return {"answer": self.llm(self.REFLECT.format(facts=block, question=question), 1000),
-                "used": [f["id"] for f in facts]}
+        answer = self.llm(self.REFLECT.format(facts=block, question=question), 1000)
+        saved = []
+        if persist:
+            saved = self.save_observations(question, facts, scope)
+        return {"answer": answer, "used": [f["id"] for f in facts], "observations": saved}
+
+    @staticmethod
+    def compute_trend(dates):
+        """基于证据时间分布计算 rising / stable / falling（Hindsight 思路）。"""
+        ds = sorted(str(d)[:10] for d in dates if d)
+        if len(ds) < 2:
+            return "unknown"
+        mid = len(ds) // 2
+        early, late = ds[:mid], ds[mid:]
+        try:
+            from datetime import date as _date
+            e = sum(_date.fromisoformat(x).toordinal() for x in early) / len(early)
+            l = sum(_date.fromisoformat(x).toordinal() for x in late) / len(late)
+            gap = (l - e) / max(1, (late[-1] and _date.fromisoformat(late[-1]).toordinal()) - (early[0] and _date.fromisoformat(early[0]).toordinal()) or 1)
+            if gap > 0.35:
+                return "rising"
+            if gap < -0.35:
+                return "falling"
+        except Exception:
+            pass
+        return "stable"
+
+    def save_observations(self, question, facts, scope="default"):
+        by_id = {f["id"]: f for f in facts}
+        block = "\n".join(f"[{f['id']}] {f['text']}" for f in facts)
+        raw = self.parse_json(self.llm(
+            self.OBSERVE_PROMPT.replace("{facts}", block).replace("{question}", question), 1000))
+        items = raw.get("observations", []) if isinstance(raw, dict) else []
+        out = []
+        for it in items if isinstance(items, list) else []:
+            if not isinstance(it, dict) or not it.get("content"):
+                continue
+            evidence, ids, dates = [], [], []
+            for ev in it.get("evidence") or []:
+                if not isinstance(ev, dict):
+                    continue
+                try:
+                    fid = int(ev.get("fact_id"))
+                except (TypeError, ValueError):
+                    continue
+                if fid not in by_id:
+                    continue
+                ids.append(fid)
+                rr = self.c.execute("SELECT recorded_at FROM items WHERE id=?", (fid,)).fetchone()
+                dates.append(by_id[fid].get("valid_from") or (rr["recorded_at"] if rr else None))
+                evidence.append({"fact_id": fid, "quote": str(ev.get("quote", ""))[:300],
+                                 "relevance": str(ev.get("relevance", ""))[:200]})
+            if not evidence:
+                continue
+            cur = self.c.execute("""INSERT INTO observations(title,content,evidence,trend,confidence,scope,source_ids,created)
+                                    VALUES(?,?,?,?,?,?,?,?)""",
+                (str(it.get("title", ""))[:120], str(it.get("content", ""))[:2000], jdump(evidence),
+                 self.compute_trend(dates), min(1.0, 0.5 + 0.1 * len(evidence)), scope, jdump(ids), now()))
+            out.append({"id": cur.lastrowid, "title": it.get("title"), "trend": self.compute_trend(dates)})
+        self.audit("observe", None, f"question={question[:120]} saved={len(out)}", "reflect")
+        self.c.commit()
+        return out
+
+    def observations(self, scope="default", limit=20):
+        return [dict(r) for r in self.c.execute(
+            "SELECT id,title,content,evidence,trend,confidence,created FROM observations WHERE scope=? ORDER BY id DESC LIMIT ?",
+            (scope, limit))]
+
+    def rerank(self, query, ids, scope="default"):
+        rows = []
+        for iid in ids[:20]:
+            r = self.c.execute("SELECT id,scope,subject,predicate,object,content FROM items WHERE id=?", (iid,)).fetchone()
+            if r and r["scope"] == scope:
+                rows.append(r)
+        if not rows:
+            return []
+        lines = "\n".join(f"{i+1}. {r['content'][:200]}" for i, r in enumerate(rows))
+        raw = self.parse_json(self.llm(
+            self.RERANK_PROMPT.replace("{query}", query).replace("{candidates}", lines), 500))
+        scores = raw if isinstance(raw, list) else []
+        out = []
+        for idx, r in enumerate(rows):
+            v = scores[idx] if idx < len(scores) and isinstance(scores[idx], dict) else {}
+            try:
+                score = float(v.get("score", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                score = 0.0
+            if v.get("keep", score >= 0.4) and score >= 0.2:
+                out.append({"id": r["id"], "text": r["content"], "score": round(score, 3)})
+        out.sort(key=lambda x: -x["score"])
+        return out
+
+    def resolve_entities(self, threshold=0.82, cooccur_min=2):
+        """本地实体消歧：trigram 相似度 + 共现信号 + union-find（Hindsight 思路）。"""
+        import difflib
+        rows = list(self.c.execute("SELECT id,canonical FROM entities"))
+        if len(rows) < 2:
+            return {"merged": 0}
+        parent = {r["id"]: r["id"] for r in rows}
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        def union(a, b):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+        names = {r["id"]: r["canonical"] for r in rows}
+        cooccur = {}
+        for r in self.c.execute("SELECT DISTINCT entity_id FROM entity_links"):
+            pass
+        for r in self.c.execute("""SELECT e1.entity_id a, e2.entity_id b FROM entity_links e1
+                   JOIN entity_links e2 ON e1.item_id=e2.item_id WHERE e1.entity_id<e2.entity_id"""):
+            k = (r["a"], r["b"])
+            cooccur[k] = cooccur.get(k, 0) + 1
+        ids = list(names)
+        for i, a in enumerate(ids):
+            for b in ids[i + 1:]:
+                na, nb = names[a], names[b]
+                sim = difflib.SequenceMatcher(None, na, nb).ratio()
+                sim = max(sim, cosine(vectorize(na), vectorize(nb)))
+                if sim >= threshold or (sim >= 0.6 and cooccur.get((min(a, b), max(a, b)), 0) >= cooccur_min):
+                    union(a, b)
+        clusters = {}
+        for i in ids:
+            clusters.setdefault(find(i), []).append(i)
+        mentions = {}
+        for r in self.c.execute("SELECT entity_id,count(*) n FROM entity_links GROUP BY entity_id"):
+            mentions[r["entity_id"]] = r["n"]
+        merged = 0
+        for members in clusters.values():
+            if len(members) < 2:
+                continue
+            canonical_id = min(members, key=lambda x: (-mentions.get(x, 0), len(names[x]), names[x]))
+            canonical = names[canonical_id]
+            for m in members:
+                if m == canonical_id:
+                    continue
+                self.c.execute("INSERT OR IGNORE INTO entity_links(item_id,entity_id,role) " +
+                               "SELECT item_id,?,role FROM entity_links WHERE entity_id=?", (canonical_id, m))
+                self.c.execute("DELETE FROM entity_links WHERE entity_id=?", (m,))
+                self.c.execute("UPDATE edges SET src=? WHERE src=?", (canonical_id, m))
+                self.c.execute("UPDATE edges SET dst=? WHERE dst=?", (canonical_id, m))
+                self.c.execute("DELETE FROM entities WHERE id=?", (m,))
+                merged += 1
+            self.c.execute("UPDATE entities SET canonical=? WHERE id=?", (canonical, canonical_id))
+            self.audit("entity_merge", canonical_id, ",".join(names[m] for m in members)[:200], "resolve")
+        self.c.commit()
+        return {"merged": merged, "clusters": len(clusters)}
 
     def context(self, query, scope="default"):
         facts = self.recall(query, scope, K)
@@ -571,7 +737,7 @@ class Engine:
         return text[:MAX_PROMPT_CHARS]
 
     # ---------- 巩固 / 遗忘 / 治理 ----------
-    def consolidate(self, scope="default"):
+    def consolidate(self, scope="default", llm_summary=False):
         rows = list(self.c.execute("""SELECT id,kind,subject,content,confidence,recorded_at,access_count
                                       FROM items WHERE state='active' AND scope=?""", (scope,)))
         changed = 0
@@ -584,8 +750,25 @@ class Engine:
                 changed += 1
             else:
                 self.c.execute("UPDATE items SET tier=? WHERE id=?", (tier, r["id"]))
+        summarized = 0
+        if llm_summary:
+            groups = {}
+            for r in self.c.execute("""SELECT id,schema_id,content FROM items
+                      WHERE state='active' AND scope=? AND schema_id IS NOT NULL ORDER BY schema_id""", (scope,)):
+                groups.setdefault(r["schema_id"], []).append(r)
+            for sid, items in list(groups.items())[:3]:
+                if len(items) < 3:
+                    continue
+                txt = "\n".join(f"- {x['content'][:160]}" for x in items[:12])
+                summary = self.llm(self.COMPRESS.replace("{items}", txt), 250).strip()
+                if summary:
+                    self.c.execute("INSERT OR IGNORE INTO schemas(name,definition,created) VALUES(?,?,?)",
+                                   (f"auto:{sid}", summary[:500], now()))
+                    for x in items:
+                        self.c.execute("UPDATE items SET tier='cold' WHERE id=?", (x["id"],))
+                    summarized += 1
         self.c.commit()
-        return {"scanned": len(rows), "forgotten": changed}
+        return {"scanned": len(rows), "forgotten": changed, "summarized": summarized}
 
     def forget(self, item_id, reason="user", scope="default"):
         r = self.c.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
@@ -648,7 +831,7 @@ class Engine:
 
     def stats(self):
         out = {}
-        for t in ("items", "entities", "edges", "schemas", "intents", "episodes", "audit", "tombstones", "profiles"):
+        for t in ("items", "entities", "edges", "schemas", "intents", "episodes", "audit", "tombstones", "profiles", "observations"):
             out[t] = self.c.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
         out["active"] = self.c.execute("SELECT count(*) FROM items WHERE state='active'").fetchone()[0]
         out["quarantined"] = self.c.execute("SELECT count(*) FROM items WHERE quarantine=1").fetchone()[0]

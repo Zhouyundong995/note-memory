@@ -33,8 +33,16 @@ TOOLS = [
             {"text": {"type": "string"}, "scope": {"type": "string"}}, ["text"]),
     _schema("notes_recall", "混合检索:关键词+向量+实体图,返回带置信度与时效的 top-k",
             {"query": {"type": "string"}, "k": {"type": "integer"}}, ["query"]),
-    _schema("notes_reflect", "跨记忆反思综合,给出带编号依据的答案",
-            {"question": {"type": "string"}}, ["question"]),
+    _schema("notes_reflect", "跨记忆反思综合,给出带编号依据的答案;persist=true 会把有证据的观察写回长期记忆",
+            {"question": {"type": "string"}, "persist": {"type": "boolean"}}, ["question"]),
+    _schema("notes_observations", "查看反思沉淀出的观察及其证据/趋势",
+            {"limit": {"type": "integer"}}, []),
+    _schema("notes_rerank", "云端 LLM 对候选记忆逐条打分并剪枝(显式调用,不进自动路径)",
+            {"query": {"type": "string"}, "ids": {"type": "array", "items": {"type": "integer"}}}, ["query", "ids"]),
+    _schema("notes_resolve_entities", "本地实体消歧:相似度+共现聚类后合并实体与边",
+            {"threshold": {"type": "number"}}, []),
+    _schema("notes_consolidate", "巩固:衰减分层/低价值遗忘,可选 LLM 图式压缩",
+            {"llm_summary": {"type": "boolean"}}, []),
     _schema("notes_forget", "可逆遗忘:移入 tombstone,可 restore",
             {"item_id": {"type": "integer"}, "reason": {"type": "string"}}, ["item_id"]),
     _schema("notes_restore", "恢复一条被遗忘的记忆",
@@ -182,7 +190,15 @@ class NotesMemoryProvider(MemoryProvider):
             if tool_name == "notes_recall":
                 return jdump(e.recall(args["query"], self.scope, int(args.get("k", 8))))
             if tool_name == "notes_reflect":
-                return jdump(e.reflect(args["question"], self.scope))
+                return jdump(e.reflect(args["question"], self.scope, bool(args.get("persist", False))))
+            if tool_name == "notes_observations":
+                return jdump(e.observations(self.scope, int(args.get("limit", 20))))
+            if tool_name == "notes_rerank":
+                return jdump(e.rerank(args["query"], [int(x) for x in args.get("ids", [])], self.scope))
+            if tool_name == "notes_resolve_entities":
+                return jdump(e.resolve_entities(float(args.get("threshold", 0.82))))
+            if tool_name == "notes_consolidate":
+                return jdump(e.consolidate(self.scope, bool(args.get("llm_summary", False))))
             if tool_name == "notes_forget":
                 return jdump(e.forget(int(args["item_id"]), args.get("reason", "user"), self.scope))
             if tool_name == "notes_restore":

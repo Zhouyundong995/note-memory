@@ -1,5 +1,5 @@
 name: notes-memory
 kind: memory-provider
-version: 1.1.0
+version: 1.2.0
 description: 本地 SQLite/笔记存储 + 云端 LLM 的结构化记忆：事实/信念、双时态知识图谱、混合检索、反思、可逆遗忘、审计与多 Agent 隔离
 author: local
