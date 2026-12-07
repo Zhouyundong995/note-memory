@@ -107,8 +107,21 @@ Operations: `python cli.py doctor|stats|framework|eval|recall|retain|queue`. `ev
 
 Measured on the 6-case local benchmark: trigram-only hit@3 = 0.667, MRR = 0.556; with the real embedding arm hit@3 = 1.0, MRR = 0.917.
 
+
+## 100-case benchmark
+
+`bench/` contains a 100-question harness (40 direct, 30 paraphrased, 10 multi-hop, 10 temporal/update, 10 abstention). It seeds a throwaway engine, backfills embeddings and lexicons, then reports hit@1/3/5, MRR and abstention behaviour.
+
+| version | hit@1 | hit@3 | hit@5 | MRR | failures |
+| --- | --- | --- | --- | --- | --- |
+| v2.0.0 | 0.522 | 0.756 | 0.833 | 0.638 | 25 |
+| v2.1.0 | 0.622 | 0.856 | 0.922 | 0.743 | 8 |
+
+v2.1.0 changes driven by the failures: evidence gate separating retrieval evidence from confidence priors (abstention 9/10), history mode for "之前/上一版" queries (historical 10/10), LLM-generated per-item lexicon arm, smart recall with query expansion only when the base search is empty, LLM answerability check only for low-overlap ambiguous cases, embedding disk cache and circuit breaker, LLM throttling with 429 retry.
+
 ## Changelog
 
+- 2.1.0: evidence gate, history mode, lexicon arm, smart recall/query expansion, LLM answerability check, embedding cache/circuit breaker, 100-case benchmark.
 - 2.0.0: framework layer (versioned schema, explicit pipeline/lifecycle/arm registry), weighted RRF, standalone CLI, local eval harness with semantic/trigram comparison.
 - 1.4.0: real semantic embeddings via `/embeddings`, durable async write queue, local HTTP API server, embedding backfill tool.
 - 1.3.0: LLM query decomposition + deep recall, meta-memory calibration, procedural memory, idempotent markdown bootstrap.
