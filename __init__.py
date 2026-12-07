@@ -43,6 +43,10 @@ TOOLS = [
             {"text": {"type": "string"}}, ["text"]),
     _schema("notes_bootstrap", "把已有 markdown 笔记幂等导入记忆引擎",
             {"path": {"type": "string"}}, []),
+    _schema("notes_embed", "为存量记忆补算真实语义向量(走 embedding API)",
+            {"limit": {"type": "integer"}}, []),
+    _schema("notes_queue", "查看异步写入队列深度/刷盘",
+            {"flush": {"type": "boolean"}}, []),
     _schema("notes_observations", "查看反思沉淀出的观察及其证据/趋势",
             {"limit": {"type": "integer"}}, []),
     _schema("notes_rerank", "云端 LLM 对候选记忆逐条打分并剪枝(显式调用,不进自动路径)",
@@ -144,7 +148,7 @@ class NotesMemoryProvider(MemoryProvider):
         text = f"User: {str(user_content)[:4000]}\nAssistant: {str(assistant_content)[:4000]}"
         self.engine.add_turn("user", str(user_content), session_id, self.scope)
         self.engine.add_turn("assistant", str(assistant_content), session_id, self.scope)
-        self._bg(lambda: self.engine.retain(text, self.scope, "turn-sync", source_ref=session_id))
+        self.engine.enqueue_retain(text, self.scope, "turn-sync", session_id)
 
     def on_delegation(self, task, result, *, child_session_id="", **kwargs) -> None:
         if not self.engine or self.read_only:
@@ -208,6 +212,13 @@ class NotesMemoryProvider(MemoryProvider):
                 return jdump(e.procedural(args["text"], self.scope))
             if tool_name == "notes_bootstrap":
                 return jdump(e.bootstrap(args.get("path", "/root/notes/memory.md"), self.scope))
+            if tool_name == "notes_embed":
+                return jdump(e.backfill_embeddings(int(args.get("limit", 500))))
+            if tool_name == "notes_queue":
+                depth = e.queue_depth()
+                if args.get("flush"):
+                    return jdump({"before": depth, **e.flush_queue()})
+                return jdump({"depth": depth})
             if tool_name == "notes_observations":
                 return jdump(e.observations(self.scope, int(args.get("limit", 20))))
             if tool_name == "notes_rerank":
