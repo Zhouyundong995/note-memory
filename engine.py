@@ -154,6 +154,10 @@ class Engine:
         self.api = str(cfg.get("api") or API)
         self.model = str(cfg.get("model") or MODEL)
         self.key_env = str(cfg.get("key_env") or KEY_ENV)
+        self.embed_model = str(cfg.get("embed_model") or os.environ.get("NOTES_MEMORY_EMBED_MODEL") or "")
+        self.embed_api = str(cfg.get("embed_api") or
+                             os.environ.get("NOTES_MEMORY_EMBED_API") or
+                             self.api.replace("/chat/completions", "/embeddings"))
         self.key = api_key(self.home, self.key_env)
         self.lock = threading.RLock()
         self.c = self._connect()
@@ -161,6 +165,9 @@ class Engine:
         self._cache: dict[str, str] = {}       # prefetch 结果缓存
         self._pending: list[str] = []
         self._threads: list[threading.Thread] = []
+        self.queue_path = self.dir / "queue.jsonl"
+        self._stop = threading.Event()
+        self._worker = None
 
     def _connect(self):
         c = sqlite3.connect(self.db_path, check_same_thread=False)
@@ -201,6 +208,7 @@ class Engine:
           payload TEXT, reason TEXT, ts TEXT, restored INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY, name TEXT,
           snapshot TEXT, ts TEXT);
+        CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS observations(
           id INTEGER PRIMARY KEY, title TEXT, content TEXT, evidence TEXT,
           trend TEXT, confidence REAL, scope TEXT DEFAULT 'default',
@@ -209,6 +217,8 @@ class Engine:
         cols = {r["name"] for r in c.execute("PRAGMA table_info(items)")}
         if "veracity" not in cols:
             c.execute("ALTER TABLE items ADD COLUMN veracity TEXT DEFAULT 'unknown'")
+        if "semvec" not in cols:
+            c.execute("ALTER TABLE items ADD COLUMN semvec BLOB")
         old = c.execute("SELECT sql FROM sqlite_master WHERE name='items_fts'").fetchone()
         if old and "trigram" not in (old["sql"] or ""):
             c.execute("DROP TABLE items_fts")
@@ -221,6 +231,72 @@ class Engine:
                 c.execute("INSERT INTO items_fts(rowid,subject,predicate,object,content) VALUES(?,?,?,?,?)",
                           (r["id"], r["subject"], r["predicate"], r["object"], r["content"]))
         return c
+
+    # ---------- 异步持久写入队列 ----------
+    def enqueue_retain(self, text, scope="default", actor="turn-sync", source_ref=None):
+        job = {"text": text[:12000], "scope": scope, "actor": actor, "source_ref": source_ref}
+        with self.lock:
+            with open(self.queue_path, "a", encoding="utf-8") as f:
+                f.write(jdump(job) + "\n")
+        if self._worker is None or not self._worker.is_alive():
+            self._worker = threading.Thread(target=self._worker_loop, daemon=True, name="notes-memory-writer")
+            self._worker.start()
+        return {"queued": True}
+
+    def _worker_loop(self):
+        while not self._stop.is_set():
+            try:
+                with self.lock:
+                    if not self.queue_path.exists():
+                        lines = []
+                    else:
+                        lines = self.queue_path.read_text(encoding="utf-8").splitlines()
+                if not lines:
+                    self._stop.wait(0.5)
+                    continue
+                job = json.loads(lines[0])
+                with self.lock:
+                    self.retain(job["text"], job.get("scope", "default"),
+                                job.get("actor", "turn-sync"), job.get("source_ref"))
+                    self.queue_path.write_text("\n".join(lines[1:]) + ("\n" if len(lines) > 1 else ""),
+                                               encoding="utf-8")
+            except Exception as e:
+                with self.lock:
+                    try:
+                        self.audit("queue_error", None, str(e)[:300], "worker")
+                        self.c.commit()
+                        if self.queue_path.exists():
+                            rest = self.queue_path.read_text(encoding="utf-8").splitlines()[1:]
+                            self.queue_path.write_text("\n".join(rest) + ("\n" if rest else ""), encoding="utf-8")
+                    except Exception:
+                        pass
+                self._stop.wait(0.5)
+
+    def flush_queue(self):
+        self._stop.set()
+        if self._worker and self._worker.is_alive():
+            self._worker.join(timeout=15)
+        with self.lock:
+            if not self.queue_path.exists():
+                return {"flushed": 0}
+            lines = [x for x in self.queue_path.read_text(encoding="utf-8").splitlines() if x.strip()]
+            n = 0
+            for line in lines:
+                try:
+                    job = json.loads(line)
+                    self.retain(job["text"], job.get("scope", "default"),
+                                job.get("actor", "flush"), job.get("source_ref"))
+                    n += 1
+                except Exception:
+                    pass
+            self.queue_path.write_text("", encoding="utf-8")
+            return {"flushed": n}
+
+    def queue_depth(self):
+        try:
+            return len([x for x in self.queue_path.read_text(encoding="utf-8").splitlines() if x.strip()])
+        except OSError:
+            return 0
 
     # ---------- LLM ----------
     def llm(self, prompt: str, max_tokens: int = 1200) -> str:
@@ -238,6 +314,50 @@ class Engine:
             except Exception as e:
                 if attempt:
                     raise RuntimeError(f"LLM 失败: {type(e).__name__}: {e}") from e
+
+    def embed_batch(self, texts):
+        """真实语义向量：走同一个 OpenAI 兼容 API 的 /embeddings 端点。未配置则返回 []。"""
+        if not self.embed_model or not self.key:
+            return []
+        texts = [str(x or "")[:2000] for x in texts]
+        if not texts:
+            return []
+        body = json.dumps({"model": self.embed_model, "input": texts}).encode()
+        req = urllib.request.Request(self.embed_api, data=body, headers={
+            "Content-Type": "application/json", "Authorization": "Bearer " + self.key})
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                data = json.load(r)
+            rows = data.get("data", [])
+            rows.sort(key=lambda x: x.get("index", 0))
+            vecs = [list(map(float, x.get("embedding") or [])) for x in rows]
+            dim = len(vecs[0]) if vecs else 0
+            if dim:
+                self.c.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('embed_dim',?)", (str(dim),))
+                self.c.commit()
+            return [packvec(v) for v in vecs]
+        except Exception:
+            return []
+
+    def embed_one(self, text):
+        v = self.embed_batch([text])
+        return v[0] if v else None
+
+    def backfill_embeddings(self, limit=500):
+        rows = list(self.c.execute("""SELECT id,content FROM items
+                   WHERE state='active' AND semvec IS NULL AND quarantine=0 ORDER BY id DESC LIMIT ?""", (limit,)))
+        if not rows:
+            return {"embedded": 0, "pending": 0}
+        done = 0
+        for i in range(0, len(rows), 32):
+            chunk = rows[i:i + 32]
+            vecs = self.embed_batch([r["content"] for r in chunk])
+            for r, v in zip(chunk, vecs):
+                self.c.execute("UPDATE items SET semvec=? WHERE id=?", (v, r["id"]))
+                done += 1
+        self.c.commit()
+        pending = self.c.execute("SELECT count(*) FROM items WHERE state='active' AND semvec IS NULL").fetchone()[0]
+        return {"embedded": done, "pending": pending}
 
     @staticmethod
     def parse_json(text: str):
@@ -469,6 +589,16 @@ class Engine:
             if isinstance(pr, dict) and pr.get("name"):
                 self.c.execute("INSERT INTO profiles(name,snapshot,ts) VALUES(?,?,?)",
                                (str(pr["name"]), jdump(pr.get("value")), now()))
+        if added and self.embed_model:
+            for i in range(0, len(added), 32):
+                chunk = added[i:i + 32]
+                texts = []
+                for iid in chunk:
+                    r = self.c.execute("SELECT content FROM items WHERE id=?", (iid,)).fetchone()
+                    texts.append(r["content"] if r else "")
+                vecs = self.embed_batch(texts)
+                for iid, v in zip(chunk, vecs):
+                    self.c.execute("UPDATE items SET semvec=? WHERE id=?", (v, iid))
         self.c.commit()
         return {"added": added, "quarantined": quarantined, "schemas": len(raw.get("schemas") or []) if isinstance(raw, dict) else 0,
                 "intents": len(raw.get("intents") or []) if isinstance(raw, dict) else 0}
@@ -516,6 +646,20 @@ class Engine:
                 vec.append((r["id"], sim))
         if vec:
             add_arm("vector", vec)
+
+        # 臂 2b：真实语义向量（云端 embedding API，本地存储）
+        sem = []
+        if self.embed_model:
+            qsem_raw = self.embed_one(query)
+            qsem = unpackvec(qsem_raw) if qsem_raw else None
+            if qsem:
+                for r in self.c.execute("""SELECT id,semvec FROM items WHERE state='active'
+                          AND quarantine=0 AND semvec IS NOT NULL"""):
+                    s = cosine(qsem, unpackvec(r["semvec"]))
+                    if s > 0.25:
+                        sem.append((r["id"], s))
+        if sem:
+            add_arm("semantic", sem)
 
         # 臂 3：实体图 / 因果边扩展
         seed = list(dict.fromkeys(i for ids in arms.values() for i in ids[:12]))
@@ -958,6 +1102,9 @@ class Engine:
         out["active"] = self.c.execute("SELECT count(*) FROM items WHERE state='active'").fetchone()[0]
         out["quarantined"] = self.c.execute("SELECT count(*) FROM items WHERE quarantine=1").fetchone()[0]
         out["working_turns"] = len(self.working)
+        out["queue_depth"] = self.queue_depth()
+        out["embed_model"] = self.embed_model or None
+        out["embed_dim"] = (self.c.execute("SELECT value FROM meta WHERE key='embed_dim'").fetchone() or [None])[0]
         out["tiers"] = {r["tier"]: r["n"] for r in self.c.execute(
             "SELECT tier,count(*) n FROM items WHERE state='active' GROUP BY tier")}
         return out
@@ -973,6 +1120,10 @@ class Engine:
         return [dict(r) for r in self.c.execute(q, args)]
 
     def close(self):
+        try:
+            self.flush_queue()
+        except Exception:
+            pass
         self.flush_working()
         try:
             self.c.commit()
