@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS items(
   modality TEXT DEFAULT 'text', embodied TEXT DEFAULT '{}',
   vector BLOB, semvec BLOB, schema_id INTEGER, access_count INTEGER DEFAULT 0,
   last_accessed TEXT, trust REAL DEFAULT 1.0, quarantine INTEGER DEFAULT 0,
-  veracity TEXT DEFAULT 'unknown');
+  veracity TEXT DEFAULT 'unknown', lex TEXT);
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
   subject, predicate, object, content, content='items', content_rowid='id',
   tokenize='trigram');
@@ -97,6 +97,8 @@ def migrate(c):
         c.execute("ALTER TABLE items ADD COLUMN veracity TEXT DEFAULT 'unknown'")
     if "semvec" not in cols:
         c.execute("ALTER TABLE items ADD COLUMN semvec BLOB")
+    if "lex" not in cols:
+        c.execute("ALTER TABLE items ADD COLUMN lex TEXT")
     if version < SCHEMA_VERSION:
         c.execute("DELETE FROM schema_meta")
         c.execute("INSERT INTO schema_meta(version) VALUES(?)", (SCHEMA_VERSION,))
